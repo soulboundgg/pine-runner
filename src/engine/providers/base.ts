@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+
+import { EngineError } from "../errors.ts";
 import { canonicalTimeframe, timeframeMs } from "../timeframes.ts";
 import type {
   HistoryWindow,
@@ -98,6 +100,20 @@ export abstract class VenueProvider implements PineProvider {
     const klines = [...byTime.values()]
       .sort((a, b) => a.openTime - b.openTime)
       .map((bar) => toKline(bar, step));
+    if (this.window.requireCompleteHistory) {
+      const expectedLast = Math.floor(to / step) * step - step;
+      if (klines.at(-1)?.openTime !== expectedLast)
+        throw new EngineError(
+          "candle_not_ready",
+          `${this.venue}:${symbol} ${canonicalTimeframe(timeframe)} closed candle is not published yet`
+        );
+      const first = Math.ceil(from / step) * step;
+      if (klines[0]?.openTime !== first || klines.length !== (expectedLast - first) / step + 1)
+        throw new EngineError(
+          "market_data_failed",
+          `${this.venue}:${symbol} ${timeframe} history is incomplete`
+        );
+    }
     this.stats.requests.push({
       symbol,
       timeframe,

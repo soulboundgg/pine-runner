@@ -10,6 +10,7 @@ export const PINE_RUNNER_PATHS = {
   health: "/health",
   compile: "/v1/compile",
   backtest: "/v1/backtest",
+  run: "/v1/run",
 } as const;
 
 export const PINE_RUNNER_TIMESTAMP_HEADER = "x-pine-runner-timestamp";
@@ -62,6 +63,7 @@ export type ErrorCode =
   | "not_a_strategy"
   | "market_data_failed"
   | "self_check_failed"
+  | "candle_not_ready"
   | "internal";
 
 export type ErrorBody = { ok: false; error: { code: ErrorCode; message: string } };
@@ -211,6 +213,56 @@ export type BacktestResult = NormalizedRun & {
   engine: EngineInfo;
   timing: { marketDataMs: number; runMs: number; totalMs: number };
 };
+
+export type RunRequest = Omit<BacktestRequest, "to" | "include"> & {
+  tradeFrom: number;
+  until: number;
+  cursor: number;
+  engineVersion: string;
+};
+export type RunAction = {
+  actionId: string;
+  kind: "fill" | "order";
+  candleClose: number;
+  action: Direction;
+  price: number | null;
+  targetExposure: number | null;
+  detail: Action | OpenOrder;
+};
+export type RunResult = {
+  ok: true;
+  ready: boolean;
+  identity: string;
+  until: number;
+  cursor: number;
+  newActions: RunAction[];
+  openOrders: OpenOrder[];
+  position: NormalizedRun["position"] | null;
+  checks: NormalizedRun["checks"] | null;
+  engine: EngineInfo;
+};
+
+export function parseRunRequest(body: unknown): RunRequest {
+  if (!isRecord(body)) throw new RequestError("bad_request", "body must be a JSON object");
+  const until = optionalTime(body, "until");
+  const tradeFrom = optionalTime(body, "tradeFrom");
+  const cursor = optionalTime(body, "cursor");
+  if (
+    until === undefined ||
+    tradeFrom === undefined ||
+    cursor === undefined ||
+    typeof body.engineVersion !== "string" ||
+    !body.engineVersion
+  ) {
+    throw new RequestError(
+      "bad_request",
+      "until, tradeFrom, cursor and engineVersion are required"
+    );
+  }
+  const request = parseBacktestRequest({ ...body, to: until });
+  const { to: _to, include: _include, ...base } = request;
+  return { ...base, tradeFrom, until, cursor, engineVersion: body.engineVersion };
+}
 
 // ── Validation ────────────────────────────────────────────────────────────────
 

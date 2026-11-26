@@ -9,6 +9,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { availableParallelism } from "node:os";
 import { verifyPineRunnerRequest } from "./auth.ts";
+import { EngineError } from "./engine/errors.ts";
 import { ENGINE } from "./engine/version.ts";
 import type { Job } from "./jobs.ts";
 import { PoolError, WorkerPool } from "./pool.ts";
@@ -18,8 +19,10 @@ import {
   PINE_RUNNER_PATHS,
   parseBacktestRequest,
   parseCompileRequest,
+  parseRunRequest,
   RequestError,
 } from "./protocol.ts";
+import { RunCache } from "./run-cache.ts";
 
 const MAX_BODY_BYTES = 1024 * 1024;
 
@@ -37,6 +40,7 @@ const STATUS: Record<ErrorCode, number> = {
   not_a_strategy: 422,
   market_data_failed: 502,
   self_check_failed: 500,
+  candle_not_ready: 425,
   internal: 500,
 };
 
@@ -70,6 +74,7 @@ function readConfig() {
 }
 
 const config = readConfig();
+const runCache = new RunCache();
 const pool = new WorkerPool({
   workerUrl: new URL("./worker.mjs", import.meta.url),
   size: config.workers,
@@ -116,6 +121,7 @@ function toJob(path: string, body: unknown): Job | null {
     return { kind: "compile", payload: parseCompileRequest(body) };
   if (path === PINE_RUNNER_PATHS.backtest)
     return { kind: "backtest", payload: parseBacktestRequest(body) };
+  if (path === PINE_RUNNER_PATHS.run) return { kind: "run", payload: parseRunRequest(body) };
   return null;
 }
 
@@ -172,7 +178,14 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
   }
 
   const started = Date.now();
-  const result = await pool.run(job);
+  const result =
+    job.kind === "run"
+      ? await runCache.run(
+          job.payload,
+          async (payload) =>
+            (await pool.run({ kind: "run", payload })) as import("./protocol.ts").RunResult
+        )
+      : await pool.run(job);
   console.info(`[pine-runner] ${job.kind} ok in ${Date.now() - started} ms`);
   sendJson(res, 200, result);
 }
@@ -183,7 +196,11 @@ const server = createServer((req, res) => {
       res.destroy();
       return;
     }
-    if (error instanceof RequestError || error instanceof PoolError) {
+    if (
+      error instanceof RequestError ||
+      error instanceof PoolError ||
+      error instanceof EngineError
+    ) {
       console.info(`[pine-runner] ${req.url} failed: ${error.code}: ${error.message}`);
       sendError(res, error.code, error.message);
       return;

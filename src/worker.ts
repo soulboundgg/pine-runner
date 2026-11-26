@@ -6,6 +6,7 @@ import { parentPort } from "node:worker_threads";
 import { runBacktest } from "./engine/backtest.ts";
 import { compileScript } from "./engine/compile.ts";
 import { EngineError } from "./engine/errors.ts";
+import { runPine } from "./engine/run.ts";
 import { assertTradeWindowSupported } from "./engine/trade-window.ts";
 import type { Job, JobRequestMessage, JobResponseMessage, JobResult } from "./jobs.ts";
 import { RequestError } from "./protocol.ts";
@@ -17,6 +18,7 @@ const port = parentPort;
 
 function runJob(job: Job): Promise<JobResult> {
   if (job.kind === "compile") return compileScript(job.payload);
+  if (job.kind === "run") return runPine(job.payload);
   return runBacktest(job.payload);
 }
 

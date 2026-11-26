@@ -27,6 +27,7 @@ export type MarketSpec = {
  * higher timeframes need their own, longer history (e.g. EMA55 on 1D).
  */
 export type HistoryWindow = {
+  requireCompleteHistory?: boolean;
   chartTimeframe: string;
   chartFrom: number;
   higherTimeframeFrom: number;

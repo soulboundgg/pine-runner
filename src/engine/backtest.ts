@@ -13,7 +13,11 @@ import { ENGINE, requireSupportedPineVersion } from "./version.ts";
 
 const DEFAULT_HTF_LOOKBACK_MS = 730 * 24 * 3_600_000;
 
-export type BacktestDeps = { providerFactory?: ProviderFactory; now?: () => number };
+export type BacktestDeps = {
+  providerFactory?: ProviderFactory;
+  now?: () => number;
+  requireCompleteHistory?: boolean;
+};
 
 export async function runBacktest(
   request: BacktestRequest,
@@ -33,6 +37,7 @@ export async function runBacktest(
   }
   const higherTimeframeFrom = request.higherTimeframeFrom ?? request.from - DEFAULT_HTF_LOOKBACK_MS;
   const provider = (deps.providerFactory ?? venueProvider)(request.venue, {
+    requireCompleteHistory: deps.requireCompleteHistory,
     chartTimeframe: request.timeframe,
     chartFrom: request.from,
     higherTimeframeFrom,
@@ -42,15 +47,29 @@ export async function runBacktest(
 
   // Load the chart series and market spec first, so venue errors are reported as
   // market-data errors rather than script errors. PineTS reuses the cached bars.
+  let chart: Awaited<ReturnType<typeof provider.getMarketData>>;
   try {
-    const chart = await provider.getMarketData(tickerId, request.timeframe);
+    chart = await provider.getMarketData(tickerId, request.timeframe);
+    if (deps.requireCompleteHistory && (!chart.length || chart.at(-1)?.openTime !== until - step)) {
+      throw new EngineError("candle_not_ready", "the requested candle is not published yet");
+    }
     if (chart.length === 0)
       throw new Error(`no ${request.timeframe} candles for ${tickerId} in the window`);
     await provider.getSymbolInfo(tickerId);
   } catch (error) {
+    if (error instanceof EngineError) throw error;
     throw new EngineError(
       "market_data_failed",
       error instanceof Error ? error.message : String(error)
+    );
+  }
+  if (
+    deps.requireCompleteHistory &&
+    (chart[0]?.openTime !== request.from || chart.length !== (until - request.from) / step)
+  ) {
+    throw new EngineError(
+      "market_data_failed",
+      "chart history is incomplete; refusing to advance the cursor"
     );
   }
 

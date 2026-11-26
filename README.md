@@ -45,6 +45,29 @@ Deployed from the Render dashboard; there is no blueprint or CI workflow. Run `p
 
 Keep it a **Private Service**. A web service would give it a public URL. Callers in the same Render workspace and region reach it at `http://pine-runner:10000`.
 
+## Try it
+
+`scripts/call.mjs` sends a `.pine` file to a running service and prints a summary. It has no dependencies and signs automatically when `PINE_RUNNER_SECRET` is set.
+
+**On Render.** The service is private, so run the client from inside it: open **Shell** on the `pine-runner` service in the dashboard, or use `render ssh <service-id>`. The secret and `PORT` are already set there.
+
+```bash
+node scripts/call.mjs test/fixtures/double-rsi.pine --from 2026-10-01      # backtest, Lighter BTC 15m
+node scripts/call.mjs test/fixtures/double-rsi.pine --compile               # check a script, list its inputs
+
+# your own script: paste it into a file first
+cat > /tmp/mine.pine <<'PINE'
+//@version=5
+strategy("Mine", overlay=true)
+...
+PINE
+node scripts/call.mjs /tmp/mine.pine --symbol ETH --timeframe 60 --from 2026-09-01
+```
+
+**Locally.** Run `pnpm dev`, which serves unsigned on `:10000`, then `node scripts/call.mjs my.pine`. Candles come from the same public Lighter API, so results match Render.
+
+Options: `--venue pacifica|lighter|binance`, `--symbol`, `--timeframe`, `--from` / `--to` (dates), `--trade-from`, `--inputs '{"Length":21}'`, `--compile`, `--full` (raw JSON).
+
 ## API
 
 `GET /health` is unsigned. Every `POST` must be signed:

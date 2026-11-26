@@ -6,13 +6,16 @@ import type {
   CompileRequest,
   CompileResult,
   ErrorCode,
+  RunRequest,
+  RunResult,
 } from "./protocol.ts";
 
 export type Job =
   | { kind: "compile"; payload: CompileRequest }
-  | { kind: "backtest"; payload: BacktestRequest };
+  | { kind: "backtest"; payload: BacktestRequest }
+  | { kind: "run"; payload: RunRequest };
 
-export type JobResult = CompileResult | BacktestResult;
+export type JobResult = CompileResult | BacktestResult | RunResult;
 
 export type JobRequestMessage = { id: number; job: Job };
 
