@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Fixed-size pool of worker threads, one job per thread. A job that outlives its
+// timeout (or a thread that dies, e.g. out of memory) gets its thread terminated
+// and replaced; the caller receives a `timeout` / `internal` error.
+import { Worker } from "node:worker_threads";
+import type { Job, JobRequestMessage, JobResponseMessage, JobResult } from "./jobs.ts";
+import type { ErrorCode } from "./protocol.ts";
+
+export class PoolError extends Error {
+  constructor(
+    readonly code: ErrorCode,
+    message: string
+  ) {
+    super(message);
+    this.name = "PoolError";
+  }
+}
+
+export type PoolOptions = {
+  workerUrl: URL;
+  size: number;
+  timeoutMs: number;
+  maxHeapMb: number;
+  maxQueue: number;
+};
+
+type Pending = {
+  id: number;
+  job: Job;
+  resolve: (result: JobResult) => void;
+  reject: (error: Error) => void;
+};
+
+type Slot = {
+  worker: Worker;
+  current: (Pending & { timer: NodeJS.Timeout }) | null;
+};
+
+export class WorkerPool {
+  private readonly slots: Slot[] = [];
+  private readonly queue: Pending[] = [];
+  private nextId = 1;
+  private closed = false;
+
+  constructor(private readonly options: PoolOptions) {
+    for (let index = 0; index < options.size; index += 1) this.slots.push(this.spawn());
+  }
+
+  get stats() {
+    return {
+      size: this.slots.length,
+      busy: this.slots.filter((slot) => slot.current).length,
+      queued: this.queue.length,
+    };
+  }
+
+  run(job: Job): Promise<JobResult> {
+    if (this.closed) return Promise.reject(new PoolError("internal", "pool is shut down"));
+    if (this.queue.length >= this.options.maxQueue) {
+      return Promise.reject(new PoolError("busy", "too many queued jobs; retry later"));
+    }
+    return new Promise<JobResult>((resolve, reject) => {
+      this.queue.push({ id: this.nextId++, job, resolve, reject });
+      this.dispatch();
+    });
+  }
+
+  async close(): Promise<void> {
+    this.closed = true;
+    for (const pending of this.queue.splice(0))
+      pending.reject(new PoolError("internal", "pool is shut down"));
+    await Promise.all(
+      this.slots.map(async (slot) => {
+        this.failCurrent(slot, new PoolError("internal", "pool is shut down"));
+        await slot.worker.terminate();
+      })
+    );
+  }
+
+  private spawn(): Slot {
+    const worker = new Worker(this.options.workerUrl, {
+      resourceLimits: { maxOldGenerationSizeMb: this.options.maxHeapMb },
+    });
+    const slot: Slot = { worker, current: null };
+    worker.on("message", (message: JobResponseMessage) => this.onMessage(slot, message));
+    worker.on("error", (error) =>
+      this.replace(slot, new PoolError("internal", `worker crashed: ${error.message}`))
+    );
+    worker.on("exit", (code) => {
+      if (this.closed) return;
+      this.replace(slot, new PoolError("internal", `worker exited with code ${code}`));
+    });
+    return slot;
+  }
+
+  private dispatch(): void {
+    for (const slot of this.slots) {
+      if (slot.current) continue;
+      const next = this.queue.shift();
+      if (!next) return;
+      const timer = setTimeout(() => {
+        this.replace(
+          slot,
+          new PoolError("timeout", `script ran longer than ${this.options.timeoutMs} ms`)
+        );
+      }, this.options.timeoutMs);
+      slot.current = { ...next, timer };
+      slot.worker.postMessage({ id: next.id, job: next.job } satisfies JobRequestMessage);
+    }
+  }
+
+  private onMessage(slot: Slot, message: JobResponseMessage): void {
+    const current = slot.current;
+    if (!current || current.id !== message.id) return;
+    clearTimeout(current.timer);
+    slot.current = null;
+    if (message.ok) current.resolve(message.result);
+    else current.reject(new PoolError(message.error.code, message.error.message));
+    this.dispatch();
+  }
+
+  private failCurrent(slot: Slot, error: Error): void {
+    const current = slot.current;
+    if (!current) return;
+    clearTimeout(current.timer);
+    slot.current = null;
+    current.reject(error);
+  }
+
+  /** Terminate a slot's thread (if alive), fail its job, and start a fresh thread. */
+  private replace(slot: Slot, error: Error): void {
+    const index = this.slots.indexOf(slot);
+    if (index === -1) return;
+    this.failCurrent(slot, error);
+    slot.worker.removeAllListeners();
+    void slot.worker.terminate();
+    if (this.closed) return;
+    this.slots[index] = this.spawn();
+    this.dispatch();
+  }
+}

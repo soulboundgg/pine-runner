@@ -1,0 +1,23 @@
+pine-runner
+Copyright (C) 2026 Squadz
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU Affero General Public License version 3 as published by the
+Free Software Foundation (see LICENSE). It is distributed WITHOUT ANY WARRANTY;
+without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR
+PURPOSE.
+
+Third-party software
+--------------------
+
+PineTS (https://github.com/LuxAlgo/PineTS), Copyright (c) LuxAlgo,
+licensed under AGPL-3.0. Used unmodified as an npm dependency (`pinets`, pinned
+to an exact version in package.json). src/engine/trade-window.ts wraps one of
+its internal methods at runtime; that wrapper is part of this program's source.
+
+test/fixtures/double-rsi.pine: "Double RSI" by alorse, licensed under the
+Mozilla Public License 2.0 (https://mozilla.org/MPL/2.0/); the original notice
+is kept at the top of the file.
+
+Pine Script(R) is a trademark of TradingView, Inc. This project is not affiliated
+with or endorsed by TradingView or LuxAlgo.

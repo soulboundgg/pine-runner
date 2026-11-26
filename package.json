@@ -1,0 +1,31 @@
+{
+  "name": "pine-runner",
+  "private": true,
+  "type": "module",
+  "description": "Runs Pine Script strategies unchanged (PineTS) and returns normalized signals, open orders and backtests. Render private service.",
+  "license": "AGPL-3.0-only",
+  "packageManager": "pnpm@9.15.9",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "start": "node dist/server.mjs",
+    "dev": "node build.mjs && PINE_RUNNER_INSECURE_DEV=1 node dist/server.mjs",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "lint": "biome check .",
+    "format": "biome check --write .",
+    "check": "pnpm typecheck && pnpm lint && pnpm test && pnpm build"
+  },
+  "dependencies": {
+    "pinets": "0.13.1"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.9",
+    "@types/node": "^22.10.2",
+    "esbuild": "0.27.7",
+    "typescript": "^5.7.2",
+    "vitest": "^4.1.4"
+  }
+}
