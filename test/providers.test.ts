@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { fetchJson, symbolFromTickerId } from "../src/engine/providers/base.ts";
+import {
+  aggregateBars,
+  type Bar,
+  fetchJson,
+  symbolFromTickerId,
+  VenueProvider,
+} from "../src/engine/providers/base.ts";
 import { SyntheticProvider } from "../src/engine/providers/synthetic.ts";
+import { barOpenAt, lastClosedBarOpen } from "../src/engine/timeframes.ts";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -65,5 +72,84 @@ describe("VenueProvider", () => {
   it("parses venue-qualified ticker ids", () => {
     expect(symbolFromTickerId("BINANCE:BTCUSDT.P")).toBe("BTCUSDT");
     expect(symbolFromTickerId("pacifica:btc")).toBe("BTC");
+  });
+});
+
+describe("timeframes a venue does not publish", () => {
+  const DAY = 86_400_000;
+  // Monday 2025-01-06 00:00 UTC.
+  const MONDAY = Date.UTC(2025, 0, 6);
+
+  class DailyOnlyProvider extends VenueProvider {
+    protected readonly nativeTimeframes = ["60", "1D"];
+    readonly fetched: string[] = [];
+    protected async fetchBars(_symbol: string, timeframe: string, from: number, to: number) {
+      this.fetched.push(timeframe);
+      const step = timeframe === "1D" ? DAY : 3_600_000;
+      const bars: Bar[] = [];
+      for (let open = from; open + step <= to; open += step) {
+        const day = (open - MONDAY) / step;
+        bars.push({
+          openTime: open,
+          open: 100 + day,
+          high: 110 + day,
+          low: 90 + day,
+          close: 101 + day,
+          volume: 1,
+        });
+      }
+      return bars;
+    }
+    protected async fetchMarket(symbol: string) {
+      return { symbol, base: symbol, quote: "USD", tickSize: 0.1, qtyStep: 0.001 };
+    }
+  }
+
+  it("opens weekly bars on Monday 00:00 UTC, like TradingView", () => {
+    expect(barOpenAt("1W", MONDAY + 3 * DAY)).toBe(MONDAY);
+    expect(barOpenAt("W", MONDAY - 1)).toBe(MONDAY - 7 * DAY);
+    expect(lastClosedBarOpen("1W", MONDAY + 7 * DAY + 5)).toBe(MONDAY);
+  });
+
+  it("builds weekly bars from daily ones", async () => {
+    const provider = new DailyOnlyProvider("lighter", {
+      chartTimeframe: "15",
+      chartFrom: MONDAY + 13 * DAY,
+      higherTimeframeFrom: MONDAY - 2 * DAY, // mid-week: that partial week is dropped
+      until: MONDAY + 14 * DAY,
+    });
+    const weeks = await provider.getMarketData("LIGHTER:NVDA", "W");
+    expect(provider.fetched).toEqual(["1D"]);
+    expect(weeks.map((bar) => bar.openTime)).toEqual([MONDAY, MONDAY + 7 * DAY]);
+    expect(weeks[0]).toMatchObject({ open: 100, high: 116, low: 90, close: 107, volume: 7 });
+    expect(weeks[1]?.closeTime).toBe(MONDAY + 14 * DAY);
+  });
+
+  it("builds 2h bars from 1h ones", async () => {
+    const provider = new DailyOnlyProvider("lighter", {
+      chartTimeframe: "15",
+      chartFrom: MONDAY,
+      higherTimeframeFrom: MONDAY,
+      until: MONDAY + 6 * 3_600_000,
+    });
+    const bars = await provider.getMarketData("LIGHTER:NVDA", "120");
+    expect(provider.fetched).toEqual(["60"]);
+    expect(bars).toHaveLength(3);
+  });
+
+  it("aggregates out-of-order and duplicate rows", () => {
+    const bar = (openTime: number, close: number): Bar => ({
+      openTime,
+      open: close,
+      high: close,
+      low: close,
+      close,
+      volume: 1,
+    });
+    const merged = aggregateBars(
+      [bar(MONDAY + DAY, 2), bar(MONDAY, 1), bar(MONDAY + DAY, 2)],
+      "1W"
+    );
+    expect(merged).toEqual([{ openTime: MONDAY, open: 1, high: 2, low: 1, close: 2, volume: 2 }]);
   });
 });

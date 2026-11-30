@@ -38,6 +38,7 @@ type ExchangeInfo = {
 };
 
 export class BinancePerpProvider extends VenueProvider {
+  protected readonly nativeTimeframes = Object.keys(INTERVALS);
   constructor(
     window: HistoryWindow,
     private readonly restUrl = process.env.BINANCE_FUTURES_REST_URL ?? DEFAULT_REST

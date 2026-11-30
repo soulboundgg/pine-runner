@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Deterministic random-walk candles for any timeframe. Used to dry-run a script
 // at compile time without touching a venue, and in tests.
-import { timeframeMs } from "../timeframes.ts";
+import { firstBarOpenFrom, SUPPORTED_TIMEFRAMES, timeframeMs } from "../timeframes.ts";
 import { type Bar, VenueProvider } from "./base.ts";
 import type { HistoryWindow, MarketSpec } from "./types.ts";
 
 export class SyntheticProvider extends VenueProvider {
+  protected readonly nativeTimeframes: readonly string[] = SUPPORTED_TIMEFRAMES;
   constructor(
     window: HistoryWindow,
     private readonly seed = 42
@@ -22,7 +23,7 @@ export class SyntheticProvider extends VenueProvider {
     const step = timeframeMs(timeframe);
     const scale = symbolScale(symbol);
     const bars: Bar[] = [];
-    const first = Math.ceil(from / step) * step;
+    const first = firstBarOpenFrom(timeframe, from);
     for (let openTime = first; openTime + step <= to; openTime += step) {
       bars.push(syntheticBar(openTime, step, this.seed, scale));
     }

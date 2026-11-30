@@ -44,10 +44,30 @@ export function timeframeMs(timeframe: string): number {
   return TIMEFRAME_MS[canonical] as number;
 }
 
+// The Unix epoch fell on a Thursday; TradingView weeks open Monday 00:00 UTC.
+const WEEK_OFFSET_MS = 4 * DAY;
+
+/** Where a timeframe's bar grid starts relative to the epoch. */
+export function barOffsetMs(timeframe: string): number {
+  return canonicalTimeframe(timeframe) === "1W" ? WEEK_OFFSET_MS : 0;
+}
+
+/** Open time of the bar that contains `atMs`. */
+export function barOpenAt(timeframe: string, atMs: number): number {
+  const step = timeframeMs(timeframe);
+  const offset = barOffsetMs(timeframe);
+  return Math.floor((atMs - offset) / step) * step + offset;
+}
+
+/** Open time of the first bar that opens at or after `atMs`. */
+export function firstBarOpenFrom(timeframe: string, atMs: number): number {
+  const open = barOpenAt(timeframe, atMs);
+  return open === atMs ? open : open + timeframeMs(timeframe);
+}
+
 /** Open time of the last bar that has fully closed at or before `atMs`. */
 export function lastClosedBarOpen(timeframe: string, atMs: number): number {
-  const step = timeframeMs(timeframe);
-  return Math.floor(atMs / step) * step - step;
+  return barOpenAt(timeframe, atMs) - timeframeMs(timeframe);
 }
 
 export const SUPPORTED_TIMEFRAMES = Object.keys(TIMEFRAME_MS);

@@ -29,6 +29,7 @@ type KlineRow = { t: number; o: string; h: string; l: string; c: string; v: stri
 type InfoRow = { symbol: string; tick_size: string; lot_size: string };
 
 export class PacificaProvider extends VenueProvider {
+  protected readonly nativeTimeframes = Object.keys(INTERVALS);
   private readonly headers: Record<string, string>;
 
   constructor(

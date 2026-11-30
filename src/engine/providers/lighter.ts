@@ -29,6 +29,7 @@ type OrderBookDetail = {
 };
 
 export class LighterProvider extends VenueProvider {
+  protected readonly nativeTimeframes = Object.keys(RESOLUTIONS);
   private details: Promise<OrderBookDetail[]> | null = null;
 
   constructor(

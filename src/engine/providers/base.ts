@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import { EngineError } from "../errors.ts";
-import { canonicalTimeframe, timeframeMs } from "../timeframes.ts";
+import {
+  barOffsetMs,
+  barOpenAt,
+  canonicalTimeframe,
+  firstBarOpenFrom,
+  lastClosedBarOpen,
+  timeframeMs,
+} from "../timeframes.ts";
 import type {
   HistoryWindow,
   ISymbolInfo,
@@ -33,6 +40,9 @@ export abstract class VenueProvider implements PineProvider {
     protected readonly venue: string,
     private readonly window: HistoryWindow
   ) {}
+
+  /** Timeframes the venue's API serves directly; others are built from these. */
+  protected abstract readonly nativeTimeframes: readonly string[];
 
   /** Closed bars with openTime in [from, to - step]. Order and duplicates don't matter. */
   protected abstract fetchBars(
@@ -90,7 +100,7 @@ export abstract class VenueProvider implements PineProvider {
   ): Promise<Kline[]> {
     const started = Date.now();
     const step = timeframeMs(timeframe);
-    const raw = await this.fetchBars(symbol, timeframe, from, to);
+    const raw = await this.fetchTimeframe(symbol, timeframe, from, to);
     const byTime = new Map<number, Bar>();
     for (const bar of raw) {
       if (bar.openTime < from) continue;
@@ -101,13 +111,13 @@ export abstract class VenueProvider implements PineProvider {
       .sort((a, b) => a.openTime - b.openTime)
       .map((bar) => toKline(bar, step));
     if (this.window.requireCompleteHistory) {
-      const expectedLast = Math.floor(to / step) * step - step;
+      const expectedLast = lastClosedBarOpen(timeframe, to);
       if (klines.at(-1)?.openTime !== expectedLast)
         throw new EngineError(
           "candle_not_ready",
           `${this.venue}:${symbol} ${canonicalTimeframe(timeframe)} closed candle is not published yet`
         );
-      const first = Math.ceil(from / step) * step;
+      const first = firstBarOpenFrom(timeframe, from);
       if (klines[0]?.openTime !== first || klines.length !== (expectedLast - first) / step + 1)
         throw new EngineError(
           "market_data_failed",
@@ -124,6 +134,59 @@ export abstract class VenueProvider implements PineProvider {
     });
     return klines;
   }
+
+  /**
+   * Bars for `timeframe`: fetched directly when the venue serves it, otherwise
+   * merged from the largest native timeframe that tiles it (1W from 1D, 2h
+   * from 1h), as TradingView does for timeframes an exchange doesn't publish.
+   */
+  private async fetchTimeframe(
+    symbol: string,
+    timeframe: string,
+    from: number,
+    to: number
+  ): Promise<Bar[]> {
+    if (this.nativeTimeframes.includes(timeframe)) {
+      return this.fetchBars(symbol, timeframe, from, to);
+    }
+    const source = this.sourceTimeframe(timeframe);
+    if (!source) throw new Error(`${this.venue}: no ${timeframe} candles`);
+    const start = firstBarOpenFrom(timeframe, from);
+    const bars = await this.fetchBars(symbol, source, start, to);
+    return aggregateBars(bars, timeframe);
+  }
+
+  private sourceTimeframe(timeframe: string): string | null {
+    const step = timeframeMs(timeframe);
+    const offset = barOffsetMs(timeframe);
+    const candidates = this.nativeTimeframes
+      .map((native) => ({ native, ms: timeframeMs(native) }))
+      .filter(({ ms }) => ms < step && step % ms === 0 && offset % ms === 0)
+      .sort((a, b) => b.ms - a.ms);
+    return candidates[0]?.native ?? null;
+  }
+}
+
+/** Merge lower-timeframe bars into `timeframe` buckets (open, max high, min low, last close, summed volume). */
+export function aggregateBars(bars: Bar[], timeframe: string): Bar[] {
+  const sorted = [...bars].sort((a, b) => a.openTime - b.openTime);
+  const buckets = new Map<number, Bar>();
+  let lastTime = Number.NaN;
+  for (const bar of sorted) {
+    if (bar.openTime === lastTime) continue; // duplicate rows across pages
+    lastTime = bar.openTime;
+    const openTime = barOpenAt(timeframe, bar.openTime);
+    const bucket = buckets.get(openTime);
+    if (!bucket) {
+      buckets.set(openTime, { ...bar, openTime });
+      continue;
+    }
+    bucket.high = Math.max(bucket.high, bar.high);
+    bucket.low = Math.min(bucket.low, bar.low);
+    bucket.close = bar.close;
+    bucket.volume += bar.volume;
+  }
+  return [...buckets.values()];
 }
 
 /** "PACIFICA:BTC" → "BTC", "BINANCE:BTCUSDT.P" → "BTCUSDT". */
