@@ -153,3 +153,65 @@ describe("timeframes a venue does not publish", () => {
     expect(merged).toEqual([{ openTime: MONDAY, open: 1, high: 2, low: 1, close: 2, volume: 2 }]);
   });
 });
+
+describe("live runs on a recently listed market", () => {
+  const DAY = 86_400_000;
+  const MONDAY = Date.UTC(2025, 0, 6);
+  const LISTED = MONDAY + 3 * 7 * DAY; // three weeks into the lookback
+  const UNTIL = MONDAY + 10 * 7 * DAY;
+
+  class ListedProvider extends VenueProvider {
+    protected readonly nativeTimeframes = ["15", "1D"];
+    constructor(private readonly missing: number | null = null) {
+      super("pacifica", {
+        chartTimeframe: "15",
+        chartFrom: UNTIL - DAY,
+        higherTimeframeFrom: MONDAY,
+        until: UNTIL,
+        requireCompleteHistory: true,
+      });
+    }
+    protected async fetchBars(_symbol: string, timeframe: string, from: number, to: number) {
+      const step = timeframe === "1D" ? DAY : 900_000;
+      const bars: Bar[] = [];
+      for (let open = Math.max(from, LISTED); open + step <= to; open += step) {
+        if (open === this.missing) continue;
+        bars.push({ openTime: open, open: 1, high: 1, low: 1, close: 1, volume: 1 });
+      }
+      return bars;
+    }
+    protected async fetchMarket(symbol: string) {
+      return { symbol, base: symbol, quote: "USD", tickSize: 0.1, qtyStep: 0.001 };
+    }
+  }
+
+  it("starts higher-timeframe history at the listing instead of failing", async () => {
+    const weeks = await new ListedProvider().getMarketData("PACIFICA:NVDA", "W");
+    expect(weeks[0]?.openTime).toBe(LISTED);
+    expect(weeks.at(-1)?.openTime).toBe(UNTIL - 7 * DAY);
+  });
+
+  it("still rejects a gap after the listing", async () => {
+    const provider = new ListedProvider(LISTED + 10 * DAY);
+    await expect(provider.getMarketData("PACIFICA:NVDA", "D")).rejects.toThrow(
+      "history is incomplete"
+    );
+  });
+
+  it("keeps the chart timeframe's full window", async () => {
+    class LateChart extends ListedProvider {
+      protected override async fetchBars(
+        symbol: string,
+        timeframe: string,
+        from: number,
+        to: number
+      ) {
+        const bars = await super.fetchBars(symbol, timeframe, from, to);
+        return timeframe === "15" ? bars.slice(4) : bars; // first hour missing
+      }
+    }
+    await expect(new LateChart().getMarketData("PACIFICA:NVDA", "15")).rejects.toThrow(
+      "history is incomplete"
+    );
+  });
+});

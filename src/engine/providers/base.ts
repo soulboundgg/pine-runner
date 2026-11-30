@@ -117,7 +117,14 @@ export abstract class VenueProvider implements PineProvider {
           "candle_not_ready",
           `${this.venue}:${symbol} ${canonicalTimeframe(timeframe)} closed candle is not published yet`
         );
-      const first = firstBarOpenFrom(timeframe, from);
+      // Higher timeframes ask for long lookbacks (two years by default); a market
+      // listed more recently starts at its first bar. The chart timeframe keeps
+      // its full window, which a completed backtest already proved exists.
+      const windowStart = firstBarOpenFrom(timeframe, from);
+      const isChart = timeframe === canonicalTimeframe(this.window.chartTimeframe);
+      const first = isChart
+        ? windowStart
+        : Math.max(windowStart, klines[0]?.openTime ?? windowStart);
       if (klines[0]?.openTime !== first || klines.length !== (expectedLast - first) / step + 1)
         throw new EngineError(
           "market_data_failed",
