@@ -16,6 +16,9 @@ import type {
   NormalizedRun,
   OpenOrder,
   OrderType,
+  PlotKind,
+  PlotPoint,
+  PlotSeries,
   PriceKind,
   Transition,
 } from "../protocol.ts";
@@ -85,7 +88,16 @@ export type EngineCandle = { openTime: number; open: number; close: number };
 
 export type EngineContext = {
   strategy?: EngineStrategy;
-  plots?: Record<string, { data?: Array<{ time: number; value: unknown }> }>;
+  plots?: Record<string, EnginePlot>;
+  indicator?: { overlay?: unknown };
+};
+
+type EnginePlot = {
+  title?: string;
+  plot1?: string;
+  plot2?: string;
+  options?: Record<string, unknown>;
+  data?: Array<{ time: number; value: unknown; options?: Record<string, unknown> }>;
 };
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -538,17 +550,121 @@ export function normalizeStrategyRun(
   };
 }
 
-/** Plot series by title; display only. Internal drawing buffers (__labels__ …) dropped. */
-function normalizePlots(
-  ctx: EngineContext
-): Record<string, Array<{ time: number; value: number | null }>> {
-  const plots: Record<string, Array<{ time: number; value: number | null }>> = {};
-  for (const [title, plot] of Object.entries(ctx.plots ?? {})) {
-    if (title.startsWith("__")) continue;
-    plots[title] = (plot.data ?? []).map((point) => ({
-      time: point.time,
-      value: isNum(point.value) ? point.value : null,
-    }));
+/** Plot series by key with their style; display only. Internal drawing buffers (__labels__ …) dropped. */
+function normalizePlots(ctx: EngineContext): Record<string, PlotSeries> {
+  const plots: Record<string, PlotSeries> = {};
+  // Pine draws a plot on the price pane when the script declares overlay=true
+  // or the plot sets force_overlay=true.
+  const scriptOverlay = ctx.strategy?.config?.overlay === true || ctx.indicator?.overlay === true;
+  for (const [key, plot] of Object.entries(ctx.plots ?? {})) {
+    if (key.startsWith("__")) continue;
+    const series = normalizePlotSeries(key, plot, scriptOverlay);
+    if (series) plots[key] = series;
   }
   return plots;
+}
+
+const PLOT_KIND_BY_STYLE: Record<string, PlotKind> = {
+  shape: "shape",
+  char: "char",
+  arrow: "arrow",
+  fill: "fill",
+  background: "background",
+  barcolor: "barcolor",
+  bar: "bar",
+  candle: "candle",
+};
+
+const str = (value: unknown): string | undefined =>
+  typeof value === "string" && value !== "" ? value : undefined;
+
+// Pine `na` colors reach us as undefined, null, NaN or "na".
+function colorOf(value: unknown): string | null {
+  if (typeof value !== "string" || value === "" || value === "na" || value === "NaN") return null;
+  return value;
+}
+
+function displayOf(value: unknown): string | undefined {
+  if (typeof value === "string") return value;
+  if (typeof value === "number" && value === 0) return "none";
+  return undefined;
+}
+
+function shapeDrawn(value: unknown): boolean {
+  if (typeof value === "boolean") return value;
+  return isNum(value) && value !== 0;
+}
+
+function normalizePlotSeries(
+  key: string,
+  plot: EnginePlot,
+  scriptOverlay: boolean
+): PlotSeries | null {
+  const options = plot.options ?? {};
+  const rawStyle = str(options.style);
+  const kind: PlotKind = (rawStyle && PLOT_KIND_BY_STYLE[rawStyle]) || "line";
+  const baseColor = colorOf(options.color) ?? undefined;
+  const series: PlotSeries = {
+    title: str(plot.title) ?? key,
+    kind,
+    overlay: scriptOverlay || options.force_overlay === true,
+    data: [],
+  };
+  const style = kind === "shape" ? str(options.shape) : kind === "line" ? rawStyle : undefined;
+  if (style) series.style = style;
+  if (baseColor) series.color = baseColor;
+  if (isNum(options.linewidth)) series.linewidth = options.linewidth;
+  const linestyle = str(options.linestyle);
+  if (linestyle) series.linestyle = linestyle;
+  const display = displayOf(options.display);
+  if (display) series.display = display;
+  for (const field of ["location", "size", "text", "textcolor"] as const) {
+    const value = str(options[field]);
+    if (value) series[field] = value;
+  }
+  if (kind === "fill") {
+    const plot1 = str(plot.plot1 ?? options.plot1);
+    const plot2 = str(plot.plot2 ?? options.plot2);
+    if (!plot1 || !plot2) return null;
+    series.plot1 = plot1;
+    series.plot2 = plot2;
+    if (options.gradient === true) series.gradient = true;
+  }
+  series.data = (plot.data ?? []).map((point) => normalizePlotPoint(series, point));
+  return series;
+}
+
+function normalizePlotPoint(
+  series: PlotSeries,
+  point: { time: number; value: unknown; options?: Record<string, unknown> }
+): PlotPoint {
+  const options = point.options ?? {};
+  if (series.kind === "fill" && series.gradient) {
+    return {
+      time: point.time,
+      value: null,
+      topValue: isNum(options.top_value) ? options.top_value : null,
+      bottomValue: isNum(options.bottom_value) ? options.bottom_value : null,
+      topColor: colorOf(options.top_color),
+      bottomColor: colorOf(options.bottom_color),
+    };
+  }
+
+  const out: PlotPoint = { time: point.time, value: null };
+  if (series.kind === "line" || series.kind === "bar" || series.kind === "candle") {
+    out.value = isNum(point.value) ? point.value : null;
+  } else if (series.kind === "shape" || series.kind === "char" || series.kind === "arrow") {
+    // plotarrow's sign picks the direction; absolute shapes keep their price.
+    if (series.kind === "arrow" && isNum(point.value) && point.value !== 0) out.value = point.value;
+    else if (series.location === "absolute" && isNum(point.value)) out.value = point.value;
+    else out.value = shapeDrawn(point.value) ? 1 : null;
+    const text = str(options.text);
+    if (text && text !== series.text) out.text = text;
+  }
+
+  // A per-bar color is only meaningful where the script passed one.
+  if (!("color" in options)) return out;
+  const color = colorOf(options.color);
+  if (color === null || color !== series.color) out.color = color;
+  return out;
 }

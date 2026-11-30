@@ -202,8 +202,65 @@ export type NormalizedRun = {
     sortino: number | null;
     buyAndHoldPct: number | null;
   };
-  plots: Record<string, Array<{ time: number; value: number | null }>> | null;
+  plots: Record<string, PlotSeries> | null;
   checks: { positionMatchesEngine: boolean; exitsOnlyReduce: boolean };
+};
+
+/**
+ * One Pine visual, keyed by its plot key in `plots`. Display only: the chart
+ * draws these the way TradingView does; nothing trades on them.
+ *  - line:        plot() / hline(); `value` is the series value.
+ *  - shape/char/arrow: plotshape() / plotchar() / plotarrow(); `value` 1 when drawn.
+ *  - fill:        fill(plot1, plot2); `plot1`/`plot2` are keys of other plots.
+ *  - background:  bgcolor(); `color` per bar.
+ *  - barcolor:    barcolor(); `color` per bar.
+ * A point's `color` is omitted when it equals the series `color`, and `null`
+ * when the script set `na` (nothing drawn on that bar).
+ */
+export type PlotKind =
+  | "line"
+  | "shape"
+  | "char"
+  | "arrow"
+  | "fill"
+  | "background"
+  | "barcolor"
+  | "bar"
+  | "candle";
+
+export type PlotPoint = {
+  time: number;
+  value: number | null;
+  color?: string | null;
+  // Gradient fill(top_value, bottom_value, top_color, bottom_color)
+  topValue?: number | null;
+  bottomValue?: number | null;
+  topColor?: string | null;
+  bottomColor?: string | null;
+  // plotshape()/plotchar() per-bar text
+  text?: string;
+};
+
+export type PlotSeries = {
+  title: string;
+  kind: PlotKind;
+  /** The script's own overlay flag: true draws on the price pane. */
+  overlay: boolean;
+  /** plot.style_* for lines, shape.* / char for shapes. */
+  style?: string;
+  color?: string;
+  linewidth?: number;
+  linestyle?: string;
+  /** Pine display.* value; "none" still lets a fill() use the plot. */
+  display?: string;
+  location?: string;
+  size?: string;
+  text?: string;
+  textcolor?: string;
+  plot1?: string;
+  plot2?: string;
+  gradient?: boolean;
+  data: PlotPoint[];
 };
 
 export type BacktestResult = NormalizedRun & {

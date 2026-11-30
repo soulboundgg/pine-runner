@@ -178,7 +178,8 @@ describe("normalizeStrategyRun", () => {
       winRate: 50,
     });
     expect(Object.keys(result.plots ?? {})).toEqual(["EMA"]);
-    expect(result.plots?.EMA?.[1]?.value).toBeNull();
+    expect(result.plots?.EMA?.data[1]?.value).toBeNull();
+    expect(result.plots?.EMA?.kind).toBe("line");
   });
 
   it("omits fills when asked", () => {

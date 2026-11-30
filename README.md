@@ -110,7 +110,7 @@ The full field list is in `src/protocol.ts` (`NormalizedRun`).
 | `openOrders[]`        | What the script has working now. `type: "market"` is the newest signal, which fills at the next bar's open, so act on it at once. `stop`/`limit`/`trailing_stop` are the script's own TP/SL; place them reduce-only. |
 | `fills[]`             | Every Pine order fill. `fillId` is stable across re-runs from the same anchor.                                                                                                                                       |
 | `trades[]`, `metrics` | The engine's own results; nothing is recomputed.                                                                                                                                                                     |
-| `plots`               | Display only, and only when `include.plots` is set.                                                                                                                                                                  |
+| `plots`               | Display only, and only when `include.plots` is set. Keyed by plot key: `{ title, kind, overlay, style, color, linewidth, display, plot1, plot2, gradient, data: [{ time, value, color, topValue, bottomValue, topColor, bottomColor }] }`; see `PlotSeries` in `src/protocol.ts`.                                                                                                                                                                  |
 | `checks`              | `positionMatchesEngine` and `exitsOnlyReduce`. If either fails, the request returns `self_check_failed`, and the caller must not act on the run.                                                                     |
 
 ## What's covered

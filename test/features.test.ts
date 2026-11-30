@@ -331,10 +331,56 @@ if bar_index == 10
     const { result, providers } = await run(source, 49);
     const requested = providers.flatMap((provider) => provider.stats.requests);
     expect(requested.some((request) => request.symbol === "ETH")).toBe(true);
-    const plotted = result.plots?.["ETH close"] ?? [];
+    const plotted = result.plots?.["ETH close"]?.data ?? [];
     expect(plotted).toHaveLength(50);
     // ETH trades at a different level than BTC, so this can't be BTC data.
     expect(plotted[20]?.value).toBe(ethBars[20]?.close);
     expect(plotted[20]?.value).toBeLessThan(10_000);
+  });
+});
+
+describe("plot visuals", () => {
+  const source = `//@version=5
+strategy("Visuals", overlay=true, ${FIXED})
+basis = ta.sma(close, 20)
+upper = basis + 50
+p1 = plot(basis, "Basis", color=color.orange, linewidth=2)
+p2 = plot(upper, "Upper", color=close > basis ? color.green : color.red, style=plot.style_linebr)
+fill(p1, p2, color=color.new(color.teal, 80), title="Band")
+pc = plot(close, "Close", display=display.none)
+fill(pc, p1, basis + 50, basis, color.new(color.green, 0), color.new(color.green, 100), title="Glow")
+bgcolor(close > basis ? color.new(color.green, 90) : na, title="Trend")
+plotshape(ta.crossover(close, basis), "Cross", shape.triangleup, location.belowbar, color.lime)
+if bar_index == 30
+    strategy.entry("Long", strategy.long)
+`;
+
+  it("returns styles, fill pairs, gradients and per-bar colors", async () => {
+    const { result } = await run(source, 99);
+    const plots = result.plots ?? {};
+    expect(plots.Basis).toMatchObject({ kind: "line", overlay: true, linewidth: 2 });
+    expect(plots.Basis?.color).toBeTruthy();
+    expect(plots.Upper?.style).toBe("style_linebr");
+    // Upper switches colour with the trend, so some bars carry their own colour.
+    expect(plots.Upper?.data.some((point) => typeof point.color === "string")).toBe(true);
+    expect(plots.Close?.display).toBeTruthy();
+    expect(plots.Band).toMatchObject({ kind: "fill", plot1: "Basis", plot2: "Upper" });
+    expect(plots.Glow).toMatchObject({
+      kind: "fill",
+      gradient: true,
+      plot1: "Close",
+      plot2: "Basis",
+    });
+    const glow = plots.Glow?.data.at(-1);
+    expect(glow?.topValue).toBeTypeOf("number");
+    expect(glow?.topColor).toBeTypeOf("string");
+    expect(plots.Trend?.kind).toBe("background");
+    expect(plots.Trend?.data.some((point) => point.color === null)).toBe(true);
+    expect(plots.Cross).toMatchObject({
+      kind: "shape",
+      style: "shape_triangle_up",
+      location: "BelowBar",
+    });
+    expect(plots.Cross?.data.some((point) => point.value === 1)).toBe(true);
   });
 });
