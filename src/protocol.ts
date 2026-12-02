@@ -269,6 +269,8 @@ export type BacktestResult = NormalizedRun & {
   window: { from: number; to: number; tradeFrom: number | null; higherTimeframeFrom: number };
   engine: EngineInfo;
   timing: { marketDataMs: number; runMs: number; totalMs: number };
+  /** The last closed bar of the chart window. */
+  lastBar: { openTime: number; close: number } | null;
 };
 
 export type RunRequest = Omit<BacktestRequest, "to" | "include"> & {
@@ -283,6 +285,11 @@ export type RunAction = {
   candleClose: number;
   action: Direction;
   price: number | null;
+  /**
+   * Orders only: the price the signal is anchored at. The limit or stop price,
+   * else (market orders) the close of the candle the order was placed on.
+   */
+  referencePrice?: number | null;
   targetExposure: number | null;
   detail: Action | OpenOrder;
 };

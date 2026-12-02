@@ -4,6 +4,7 @@
 // whatever its size, so pages are as large as Pacifica allows (4000 candles).
 // PACIFICA_API_CONFIG_KEY (sent as PF-API-KEY, as the app does server-side)
 // raises the limit.
+import type { SharedMarketCache } from "../../market-cache.ts";
 import { timeframeMs } from "../timeframes.ts";
 import { type Bar, fetchJson, VenueProvider } from "./base.ts";
 import type { HistoryWindow, MarketSpec } from "./types.ts";
@@ -35,9 +36,10 @@ export class PacificaProvider extends VenueProvider {
   constructor(
     window: HistoryWindow,
     private readonly restUrl = process.env.PACIFICA_REST_URL ?? DEFAULT_REST,
-    apiConfigKey = process.env.PACIFICA_API_CONFIG_KEY?.trim()
+    apiConfigKey = process.env.PACIFICA_API_CONFIG_KEY?.trim(),
+    sharedCache?: SharedMarketCache
   ) {
-    super("pacifica", window);
+    super("pacifica", window, sharedCache);
     this.headers = apiConfigKey ? { "PF-API-KEY": apiConfigKey } : {};
   }
 

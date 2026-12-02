@@ -32,12 +32,20 @@ export class RunCache {
     request: RunRequest,
     compute: (request: RunRequest) => Promise<RunResult>
   ): Promise<RunResult> {
+    return (await this.runDetailed(request, compute)).result;
+  }
+
+  async runDetailed(
+    request: RunRequest,
+    compute: (request: RunRequest) => Promise<RunResult>
+  ): Promise<{ result: RunResult; cacheHit: boolean }> {
     validateRunWindow(request);
     const key = `${runIdentity(request)}:${request.until}`;
     for (const [key, entry] of this.entries) {
       if (entry.expires <= Date.now()) this.remove(key);
     }
     let entry = this.entries.get(key);
+    const cacheHit = Boolean(entry);
     if (!entry) {
       while (this.entries.size >= this.maxEntries) {
         if (!this.evictCompleted())
@@ -77,10 +85,13 @@ export class RunCache {
       this.entries.set(key, entry);
     }
     const result = await entry.promise;
-    if (!result.ready) return { ...result, cursor: request.cursor };
+    if (!result.ready) return { result: { ...result, cursor: request.cursor }, cacheHit };
     return {
-      ...result,
-      newActions: result.newActions.filter((action) => action.candleClose > request.cursor),
+      cacheHit,
+      result: {
+        ...result,
+        newActions: result.newActions.filter((action) => action.candleClose > request.cursor),
+      },
     };
   }
 }

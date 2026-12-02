@@ -106,6 +106,7 @@ export async function runBacktest(
 
   const marketDataMs = provider.stats.requests.reduce((sum, entry) => sum + entry.ms, 0);
   const totalMs = Date.now() - started;
+  const last = ctx.marketData?.at(-1);
   return {
     ok: true,
     venue: request.venue,
@@ -117,6 +118,7 @@ export async function runBacktest(
     },
     engine: ENGINE,
     timing: { marketDataMs, runMs: Math.max(0, totalMs - marketDataMs), totalMs },
+    lastBar: last ? { openTime: last.openTime, close: last.close } : null,
     ...normalized,
   };
 }

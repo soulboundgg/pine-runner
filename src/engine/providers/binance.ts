@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Binance USDT-M perps: the feed behind TradingView's BINANCE:<SYMBOL>.P charts.
 // Not a venue we trade on; it exists to check results against TradingView.
+import type { SharedMarketCache } from "../../market-cache.ts";
 import { timeframeMs } from "../timeframes.ts";
 import { type Bar, fetchJson, VenueProvider } from "./base.ts";
 import type { HistoryWindow, MarketSpec } from "./types.ts";
@@ -41,9 +42,10 @@ export class BinancePerpProvider extends VenueProvider {
   protected readonly nativeTimeframes = Object.keys(INTERVALS);
   constructor(
     window: HistoryWindow,
-    private readonly restUrl = process.env.BINANCE_FUTURES_REST_URL ?? DEFAULT_REST
+    private readonly restUrl = process.env.BINANCE_FUTURES_REST_URL ?? DEFAULT_REST,
+    sharedCache?: SharedMarketCache
   ) {
-    super("binance", window);
+    super("binance", window, sharedCache);
   }
 
   protected async fetchBars(

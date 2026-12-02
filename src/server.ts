@@ -10,8 +10,10 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { availableParallelism } from "node:os";
 import { verifyPineRunnerRequest } from "./auth.ts";
 import { EngineError } from "./engine/errors.ts";
+import { createVenueMarketFetcher } from "./engine/providers/index.ts";
 import { ENGINE } from "./engine/version.ts";
-import type { Job } from "./jobs.ts";
+import type { Job, TimedJobResult } from "./jobs.ts";
+import { MarketDataCache } from "./market-cache.ts";
 import { PoolError, WorkerPool } from "./pool.ts";
 import {
   type ErrorBody,
@@ -75,12 +77,14 @@ function readConfig() {
 
 const config = readConfig();
 const runCache = new RunCache();
+const marketCache = new MarketDataCache(createVenueMarketFetcher());
 const pool = new WorkerPool({
   workerUrl: new URL("./worker.mjs", import.meta.url),
   size: config.workers,
   timeoutMs: config.timeoutMs,
   maxHeapMb: config.maxHeapMb,
   maxQueue: config.maxQueue,
+  marketCache,
 });
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
@@ -123,6 +127,27 @@ function toJob(path: string, body: unknown): Job | null {
     return { kind: "backtest", payload: parseBacktestRequest(body) };
   if (path === PINE_RUNNER_PATHS.run) return { kind: "run", payload: parseRunRequest(body) };
   return null;
+}
+
+function jobTargetLabel(job: Job): string {
+  if (job.kind === "compile") return "compile";
+  return `${job.kind} ${job.payload.venue.toUpperCase()}:${job.payload.symbol} ${job.payload.timeframe}`;
+}
+
+function formatTimingSuffix(timed: TimedJobResult | null, runCacheHit?: boolean): string {
+  const parts: string[] = [];
+  if (timed) {
+    parts.push(`queue=${timed.queueMs}ms`);
+    if (timed.meta) {
+      parts.push(`fetch=${timed.meta.marketDataMs}ms`);
+      parts.push(`run=${timed.meta.runMs}ms`);
+      if (timed.meta.bars > 0) parts.push(`bars=${timed.meta.bars}`);
+      const totalFetches = timed.meta.cacheHits + timed.meta.cacheMisses;
+      if (totalFetches > 0) parts.push(`candleCache=${timed.meta.cacheHits}/${totalFetches}`);
+    }
+  }
+  if (runCacheHit !== undefined) parts.push(`runCache=${runCacheHit ? "hit" : "miss"}`);
+  return parts.length ? ` (${parts.join(" ")})` : "";
 }
 
 async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -178,15 +203,37 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
   }
 
   const started = Date.now();
-  const result =
-    job.kind === "run"
-      ? await runCache.run(
-          job.payload,
-          async (payload) =>
-            (await pool.run({ kind: "run", payload })) as import("./protocol.ts").RunResult
-        )
-      : await pool.run(job);
-  console.info(`[pine-runner] ${job.kind} ok in ${Date.now() - started} ms`);
+  const label = jobTargetLabel(job);
+  let timed: TimedJobResult | null = null;
+  let runCacheHit: boolean | undefined;
+  let result: import("./jobs.ts").JobResult;
+  try {
+    if (job.kind === "run") {
+      const cached = await runCache.runDetailed(job.payload, async (payload) => {
+        timed = await pool.runTimed({ kind: "run", payload });
+        return timed.result as import("./protocol.ts").RunResult;
+      });
+      result = cached.result;
+      runCacheHit = cached.cacheHit;
+    } else {
+      timed = await pool.runTimed(job);
+      result = timed.result;
+    }
+  } catch (error) {
+    if (
+      error instanceof RequestError ||
+      error instanceof PoolError ||
+      error instanceof EngineError
+    ) {
+      console.info(
+        `[pine-runner] ${label} failed in ${Date.now() - started} ms: ${error.code}: ${error.message}`
+      );
+    }
+    throw error;
+  }
+  console.info(
+    `[pine-runner] ${label} ok in ${Date.now() - started} ms${formatTimingSuffix(timed, runCacheHit)}`
+  );
   sendJson(res, 200, result);
 }
 

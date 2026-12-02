@@ -58,6 +58,18 @@ describe("candle-close runs", () => {
     ]);
     expect(next.identity).toBe(result.identity);
   });
+  it("anchors a market order signal at its placement candle's close", async () => {
+    const result = await runPine(request, deps);
+    const order = result.newActions[0];
+    expect(order?.price).toBeNull();
+    const bars = await new SyntheticProvider({
+      chartTimeframe: "60",
+      chartFrom: FROM,
+      higherTimeframeFrom: FROM,
+      until: request.until,
+    }).getMarketData("LIGHTER:BTC", "60");
+    expect(order?.referencePrice).toBe(bars.at(-1)?.close);
+  });
   it("does not emit signals or advance the cursor if the latest candle is late", async () => {
     class LateProvider extends SyntheticProvider {
       override async getMarketData(ticker: string, timeframe: string) {

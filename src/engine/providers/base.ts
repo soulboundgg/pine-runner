@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+import type { SharedMarketCache } from "../../market-cache.ts";
 import { EngineError } from "../errors.ts";
 import {
   barOffsetMs,
@@ -16,6 +17,7 @@ import type {
   MarketSpec,
   PineProvider,
   ProviderStats,
+  Venue,
 } from "./types.ts";
 
 export type Bar = {
@@ -38,7 +40,8 @@ export abstract class VenueProvider implements PineProvider {
 
   constructor(
     protected readonly venue: string,
-    private readonly window: HistoryWindow
+    private readonly window: HistoryWindow,
+    private readonly sharedCache?: SharedMarketCache
   ) {}
 
   /** Timeframes the venue's API serves directly; others are built from these. */
@@ -78,9 +81,25 @@ export abstract class VenueProvider implements PineProvider {
   market(symbol: string): Promise<MarketSpec> {
     const cached = this.markets.get(symbol);
     if (cached) return cached;
-    const loading = this.fetchMarket(symbol);
+    const loading = this.sharedCache
+      ? this.sharedCache.getMarket(this.venue as Venue, symbol)
+      : this.fetchMarket(symbol);
     this.markets.set(symbol, loading);
     return loading;
+  }
+
+  loadRawTimeframeBars(
+    symbol: string,
+    timeframe: string,
+    from: number,
+    to: number
+  ): Promise<Bar[]> {
+    const canonical = canonicalTimeframe(timeframe) ?? timeframe;
+    return this.fetchTimeframe(symbol, canonical, from, to);
+  }
+
+  loadRawMarket(symbol: string): Promise<MarketSpec> {
+    return this.fetchMarket(symbol);
   }
 
   private historyFrom(timeframe: string): number {
@@ -100,7 +119,9 @@ export abstract class VenueProvider implements PineProvider {
   ): Promise<Kline[]> {
     const started = Date.now();
     const step = timeframeMs(timeframe);
-    const raw = await this.fetchTimeframe(symbol, timeframe, from, to);
+    const { bars: raw, hit } = this.sharedCache
+      ? await this.sharedCache.getBars(this.venue as Venue, symbol, timeframe, from, to)
+      : { bars: await this.fetchTimeframe(symbol, timeframe, from, to), hit: false };
     const byTime = new Map<number, Bar>();
     for (const bar of raw) {
       if (bar.openTime < from) continue;
@@ -138,6 +159,7 @@ export abstract class VenueProvider implements PineProvider {
       to,
       bars: klines.length,
       ms: Date.now() - started,
+      cached: hit,
     });
     return klines;
   }

@@ -2,12 +2,14 @@
 // Lighter perps: GET /candles returns at most 500 bars counted back from
 // end_timestamp, so we page backwards. Tick size and qty step come from
 // /orderBookDetails (price_decimals / size_decimals).
+import type { SharedMarketCache } from "../../market-cache.ts";
 import { type Bar, fetchJson, VenueProvider } from "./base.ts";
 import type { HistoryWindow, MarketSpec } from "./types.ts";
 
 const DEFAULT_REST = "https://mainnet.zklighter.elliot.ai/api/v1";
 const PAGE_BARS = 500;
 const MAX_PAGES = 200;
+const DETAILS_TTL_MS = 300_000;
 
 const RESOLUTIONS: Record<string, string> = {
   "1": "1m",
@@ -31,12 +33,14 @@ type OrderBookDetail = {
 export class LighterProvider extends VenueProvider {
   protected readonly nativeTimeframes = Object.keys(RESOLUTIONS);
   private details: Promise<OrderBookDetail[]> | null = null;
+  private detailsFetchedAt = 0;
 
   constructor(
     window: HistoryWindow,
-    private readonly restUrl = process.env.LIGHTER_REST_URL ?? DEFAULT_REST
+    private readonly restUrl = process.env.LIGHTER_REST_URL ?? DEFAULT_REST,
+    sharedCache?: SharedMarketCache
   ) {
-    super("lighter", window);
+    super("lighter", window, sharedCache);
   }
 
   protected async fetchBars(
@@ -93,10 +97,19 @@ export class LighterProvider extends VenueProvider {
   }
 
   private async detail(symbol: string): Promise<OrderBookDetail> {
-    this.details ??= fetchJson<{ order_book_details?: OrderBookDetail[] }>(
-      `${this.restUrl}/orderBookDetails`,
-      "lighter"
-    ).then((body) => body.order_book_details ?? []);
+    const now = Date.now();
+    if (!this.details || now - this.detailsFetchedAt > DETAILS_TTL_MS) {
+      this.detailsFetchedAt = now;
+      this.details = fetchJson<{ order_book_details?: OrderBookDetail[] }>(
+        `${this.restUrl}/orderBookDetails`,
+        "lighter"
+      )
+        .then((body) => body.order_book_details ?? [])
+        .catch((error) => {
+          this.details = null;
+          throw error;
+        });
+    }
     const detail = (await this.details).find((market) => market.symbol === symbol);
     if (!detail) throw new Error(`lighter: unknown market "${symbol}"`);
     return detail;

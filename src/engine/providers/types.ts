@@ -46,5 +46,6 @@ export type ProviderStats = {
     to: number;
     bars: number;
     ms: number;
+    cached?: boolean;
   }>;
 };

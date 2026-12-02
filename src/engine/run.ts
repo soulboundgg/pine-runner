@@ -63,6 +63,12 @@ export async function runPine(request: RunRequest, deps: BacktestDeps = {}): Pro
       candleClose: order.placedAt + step,
       action,
       price: order.limitPrice ?? order.stopPrice,
+      referencePrice:
+        order.limitPrice ??
+        order.stopPrice ??
+        (result.lastBar && order.placedAt === result.lastBar.openTime
+          ? result.lastBar.close
+          : null),
       targetExposure: null,
       detail: order,
     });

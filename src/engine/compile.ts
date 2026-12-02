@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Compile = transpile + scan inputs + a dry run on synthetic candles, so a script
 // that throws at runtime is caught at import time, not on the first live bar.
+import { createHash } from "node:crypto";
 import { Indicator, PineTS } from "pinets";
 import type { CompileRequest, CompileResult, PineInputMeta } from "../protocol.ts";
 import { classifyScriptError, EngineError } from "./errors.ts";
@@ -11,6 +12,23 @@ const DRY_RUN_TIMEFRAME = "60";
 const DRY_RUN_FROM = Date.UTC(2024, 0, 1);
 const DRY_RUN_BARS = 500;
 const HOUR = 3_600_000;
+const MAX_PREPARED_SCRIPTS = 128;
+
+const preparedScripts = new Map<string, Indicator>();
+
+function stableInputsKey(inputs: CompileRequest["inputs"]): string {
+  if (!inputs) return "";
+  const entries = Object.entries(inputs).sort(([a], [b]) => a.localeCompare(b));
+  return JSON.stringify(entries);
+}
+
+function preparedScriptKey(source: string, inputs: CompileRequest["inputs"]): string {
+  return createHash("sha256")
+    .update(source)
+    .update("\0")
+    .update(stableInputsKey(inputs))
+    .digest("hex");
+}
 
 type RawInput = {
   id: string;
@@ -26,12 +44,24 @@ type RawInput = {
 };
 
 export function prepareScript(source: string, inputs: CompileRequest["inputs"]): Indicator {
+  const key = preparedScriptKey(source, inputs);
+  const cached = preparedScripts.get(key);
+  if (cached) {
+    preparedScripts.delete(key);
+    preparedScripts.set(key, cached);
+    return cached;
+  }
   const indicator = new Indicator(source, inputs ?? {});
   try {
     indicator.prepare();
   } catch (error) {
     throw classifyScriptError(error, "transpile_failed");
   }
+  if (preparedScripts.size >= MAX_PREPARED_SCRIPTS) {
+    const oldest = preparedScripts.keys().next().value;
+    if (oldest) preparedScripts.delete(oldest);
+  }
+  preparedScripts.set(key, indicator);
   return indicator;
 }
 

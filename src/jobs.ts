@@ -17,8 +17,22 @@ export type Job =
 
 export type JobResult = CompileResult | BacktestResult | RunResult;
 
+export type JobRunMeta = {
+  marketDataMs: number;
+  runMs: number;
+  bars: number;
+  cacheHits: number;
+  cacheMisses: number;
+};
+
+export type TimedJobResult = {
+  result: JobResult;
+  queueMs: number;
+  meta?: JobRunMeta;
+};
+
 export type JobRequestMessage = { id: number; job: Job };
 
 export type JobResponseMessage =
-  | { id: number; ok: true; result: JobResult }
+  | { id: number; ok: true; result: JobResult; meta?: JobRunMeta }
   | { id: number; ok: false; error: { code: ErrorCode; message: string } };

@@ -113,10 +113,13 @@ describe("backtest", () => {
     }
   });
 
-  it("is deterministic for the same anchor", async () => {
+  it("is deterministic for the same anchor and cached prepared scripts", async () => {
     const [a, b] = await Promise.all([runBacktest(request(), deps), runBacktest(request(), deps)]);
+    const c = await runBacktest(request(), deps);
     expect(a.fills?.map((fill) => fill.fillId)).toEqual(b.fills?.map((fill) => fill.fillId));
+    expect(c.fills?.map((fill) => fill.fillId)).toEqual(a.fills?.map((fill) => fill.fillId));
     expect(a.metrics.netProfit).toBe(b.metrics.netProfit);
+    expect(c.metrics.netProfit).toBe(a.metrics.netProfit);
   });
 
   it("drops position-opening orders before tradeFrom without touching the script", async () => {

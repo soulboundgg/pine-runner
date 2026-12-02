@@ -2,8 +2,15 @@
 // Fixed-size pool of worker threads, one job per thread. A job that outlives its
 // timeout (or a thread that dies, e.g. out of memory) gets its thread terminated
 // and replaced; the caller receives a `timeout` / `internal` error.
-import { Worker } from "node:worker_threads";
-import type { Job, JobRequestMessage, JobResponseMessage, JobResult } from "./jobs.ts";
+import { MessageChannel, Worker } from "node:worker_threads";
+import type {
+  Job,
+  JobRequestMessage,
+  JobResponseMessage,
+  JobResult,
+  TimedJobResult,
+} from "./jobs.ts";
+import { attachMarketCacheHost, type SharedMarketCache } from "./market-cache.ts";
 import type { ErrorCode } from "./protocol.ts";
 
 export class PoolError extends Error {
@@ -22,18 +29,21 @@ export type PoolOptions = {
   timeoutMs: number;
   maxHeapMb: number;
   maxQueue: number;
+  marketCache?: SharedMarketCache;
 };
 
 type Pending = {
   id: number;
   job: Job;
-  resolve: (result: JobResult) => void;
+  enqueuedAt: number;
+  resolve: (result: TimedJobResult) => void;
   reject: (error: Error) => void;
 };
 
 type Slot = {
   worker: Worker;
-  current: (Pending & { timer: NodeJS.Timeout }) | null;
+  closePort: (() => void) | null;
+  current: (Pending & { queueMs: number; timer: NodeJS.Timeout }) | null;
 };
 
 export class WorkerPool {
@@ -54,13 +64,17 @@ export class WorkerPool {
     };
   }
 
-  run(job: Job): Promise<JobResult> {
+  async run(job: Job): Promise<JobResult> {
+    return (await this.runTimed(job)).result;
+  }
+
+  runTimed(job: Job): Promise<TimedJobResult> {
     if (this.closed) return Promise.reject(new PoolError("internal", "pool is shut down"));
     if (this.queue.length >= this.options.maxQueue) {
       return Promise.reject(new PoolError("busy", "too many queued jobs; retry later"));
     }
-    return new Promise<JobResult>((resolve, reject) => {
-      this.queue.push({ id: this.nextId++, job, resolve, reject });
+    return new Promise<TimedJobResult>((resolve, reject) => {
+      this.queue.push({ id: this.nextId++, job, enqueuedAt: Date.now(), resolve, reject });
       this.dispatch();
     });
   }
@@ -72,16 +86,25 @@ export class WorkerPool {
     await Promise.all(
       this.slots.map(async (slot) => {
         this.failCurrent(slot, new PoolError("internal", "pool is shut down"));
+        slot.closePort?.();
         await slot.worker.terminate();
       })
     );
   }
 
   private spawn(): Slot {
-    const worker = new Worker(this.options.workerUrl, {
+    let closePort: (() => void) | null = null;
+    const workerOptions: ConstructorParameters<typeof Worker>[1] = {
       resourceLimits: { maxOldGenerationSizeMb: this.options.maxHeapMb },
-    });
-    const slot: Slot = { worker, current: null };
+    };
+    if (this.options.marketCache) {
+      const { port1, port2 } = new MessageChannel();
+      closePort = attachMarketCacheHost(port1, this.options.marketCache);
+      workerOptions.workerData = { marketCachePort: port2 };
+      workerOptions.transferList = [port2];
+    }
+    const worker = new Worker(this.options.workerUrl, workerOptions);
+    const slot: Slot = { worker, closePort, current: null };
     worker.on("message", (message: JobResponseMessage) => this.onMessage(slot, message));
     worker.on("error", (error) =>
       this.replace(slot, new PoolError("internal", `worker crashed: ${error.message}`))
@@ -94,6 +117,7 @@ export class WorkerPool {
   }
 
   private dispatch(): void {
+    const now = Date.now();
     for (const slot of this.slots) {
       if (slot.current) continue;
       const next = this.queue.shift();
@@ -104,7 +128,7 @@ export class WorkerPool {
           new PoolError("timeout", `script ran longer than ${this.options.timeoutMs} ms`)
         );
       }, this.options.timeoutMs);
-      slot.current = { ...next, timer };
+      slot.current = { ...next, queueMs: Math.max(0, now - next.enqueuedAt), timer };
       slot.worker.postMessage({ id: next.id, job: next.job } satisfies JobRequestMessage);
     }
   }
@@ -114,8 +138,11 @@ export class WorkerPool {
     if (!current || current.id !== message.id) return;
     clearTimeout(current.timer);
     slot.current = null;
-    if (message.ok) current.resolve(message.result);
-    else current.reject(new PoolError(message.error.code, message.error.message));
+    if (message.ok) {
+      current.resolve({ result: message.result, queueMs: current.queueMs, meta: message.meta });
+    } else {
+      current.reject(new PoolError(message.error.code, message.error.message));
+    }
     this.dispatch();
   }
 
@@ -133,6 +160,7 @@ export class WorkerPool {
     if (index === -1) return;
     this.failCurrent(slot, error);
     slot.worker.removeAllListeners();
+    slot.closePort?.();
     void slot.worker.terminate();
     if (this.closed) return;
     this.slots[index] = this.spawn();
