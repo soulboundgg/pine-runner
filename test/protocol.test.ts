@@ -30,6 +30,21 @@ describe("request validation", () => {
     });
   });
 
+  it("accepts cost overrides in percent and rejects out-of-range ones", () => {
+    const costs = { commissionPct: 0.035, slippagePct: 0.05 };
+    expect(parseBacktestRequest({ ...valid, costs }).costs).toEqual(costs);
+    expect(parseBacktestRequest(valid).costs).toBeUndefined();
+    for (const bad of [
+      "0.1",
+      { commissionPct: 0.1 },
+      { commissionPct: -0.1, slippagePct: 0 },
+      { commissionPct: 2, slippagePct: 0 },
+      { commissionPct: 0.1, slippagePct: 10 },
+    ]) {
+      expect(codeOf(() => parseBacktestRequest({ ...valid, costs: bad }))).toBe("bad_request");
+    }
+  });
+
   it("rejects bad venues, timeframes and windows", () => {
     expect(codeOf(() => parseBacktestRequest({ ...valid, venue: "kraken" }))).toBe("bad_request");
     expect(codeOf(() => parseBacktestRequest({ ...valid, timeframe: "7" }))).toBe("bad_request");

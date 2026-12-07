@@ -127,6 +127,12 @@ describe("candle-close runs", () => {
       runIdentity(request)
     );
   });
+  it("keys identity on cost overrides without changing runs that send none", () => {
+    const { costs: _none, ...withoutCosts } = request;
+    expect(runIdentity({ ...withoutCosts, costs: undefined })).toBe(runIdentity(withoutCosts));
+    const charged = { ...withoutCosts, costs: { commissionPct: 0.035, slippagePct: 0.05 } };
+    expect(runIdentity(charged)).not.toBe(runIdentity(withoutCosts));
+  });
 });
 
 describe("shared candle computation cache", () => {

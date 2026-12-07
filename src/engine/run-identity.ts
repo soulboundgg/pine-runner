@@ -18,6 +18,7 @@ export function runIdentity(request: RunRequest): string {
         tradeFrom: request.tradeFrom,
         higherTimeframeFrom: request.higherTimeframeFrom ?? request.from - 730 * 86_400_000,
         engineVersion: request.engineVersion,
+        ...(request.costs ? { costs: request.costs } : {}),
       })
     )
     .digest("hex");
