@@ -2,8 +2,13 @@
 // Backtest = run the unchanged script on a venue's closed candles from a fixed
 // history anchor, then normalize the engine's own ledger.
 import { PineTS } from "pinets";
-import { type BacktestRequest, type BacktestResult, MAX_BACKTEST_BARS } from "../protocol.ts";
-import { prepareScript } from "./compile.ts";
+import {
+  type BacktestRequest,
+  type BacktestResult,
+  type CostOverrides,
+  MAX_BACKTEST_BARS,
+} from "../protocol.ts";
+import { type DeclarationProps, prepareScript } from "./compile.ts";
 import { classifyScriptError, EngineError } from "./errors.ts";
 import { type EngineCandle, type EngineContext, normalizeStrategyRun } from "./normalize.ts";
 import { type ProviderFactory, venueProvider } from "./providers/index.ts";
@@ -18,6 +23,37 @@ export type BacktestDeps = {
   now?: () => number;
   requireCompleteHistory?: boolean;
 };
+
+function medianClose(chart: ReadonlyArray<{ close: number }>): number {
+  const closes = chart
+    .map((bar) => bar.close)
+    .filter((close) => close > 0)
+    .sort((a, b) => a - b);
+  return closes[Math.floor(closes.length / 2)] ?? 0;
+}
+
+/**
+ * Pine charges commission per fill as a percent of notional and slippage in
+ * ticks. A percent slippage becomes ticks at the window's median close: exact
+ * at that price, proportionally off as price moves away from it.
+ */
+export function costDeclarationProps(
+  costs: CostOverrides,
+  chart: ReadonlyArray<{ close: number }>,
+  mintick: number
+): { props: DeclarationProps; slippageTicks: number } {
+  const price = medianClose(chart);
+  const slippageTicks =
+    mintick > 0 && price > 0 ? Math.round(((costs.slippagePct / 100) * price) / mintick) : 0;
+  return {
+    props: {
+      commission_type: "percent",
+      commission_value: costs.commissionPct,
+      slippage: slippageTicks,
+    },
+    slippageTicks,
+  };
+}
 
 export async function runBacktest(
   request: BacktestRequest,
@@ -48,6 +84,7 @@ export async function runBacktest(
   // Load the chart series and market spec first, so venue errors are reported as
   // market-data errors rather than script errors. PineTS reuses the cached bars.
   let chart: Awaited<ReturnType<typeof provider.getMarketData>>;
+  let mintick = 0;
   try {
     chart = await provider.getMarketData(tickerId, request.timeframe);
     if (deps.requireCompleteHistory && (!chart.length || chart.at(-1)?.openTime !== until - step)) {
@@ -55,7 +92,7 @@ export async function runBacktest(
     }
     if (chart.length === 0)
       throw new Error(`no ${request.timeframe} candles for ${tickerId} in the window`);
-    await provider.getSymbolInfo(tickerId);
+    mintick = Number((await provider.getSymbolInfo(tickerId))?.mintick) || 0;
   } catch (error) {
     if (error instanceof EngineError) throw error;
     throw new EngineError(
@@ -73,7 +110,8 @@ export async function runBacktest(
     );
   }
 
-  const indicator = prepareScript(request.source, request.inputs);
+  const applied = request.costs ? costDeclarationProps(request.costs, chart, mintick) : null;
+  const indicator = prepareScript(request.source, request.inputs, applied?.props);
   if (indicator.getDeclarationType() !== "strategy") {
     throw new EngineError(
       "not_a_strategy",
@@ -119,6 +157,8 @@ export async function runBacktest(
     engine: ENGINE,
     timing: { marketDataMs, runMs: Math.max(0, totalMs - marketDataMs), totalMs },
     lastBar: last ? { openTime: last.openTime, close: last.close } : null,
+    costs:
+      request.costs && applied ? { ...request.costs, slippageTicks: applied.slippageTicks } : null,
     ...normalized,
   };
 }

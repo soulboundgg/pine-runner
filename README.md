@@ -80,7 +80,9 @@ Options: `--venue pacifica|lighter|binance`, `--symbol`, `--timeframe`, `--from`
 | ------------------- | ------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------- |
 | `GET /health`       |                                                                                                        | `{ ok, engine: { name, version }, pool, license, source }`        |
 | `POST /v1/compile`  | `{ source, inputs? }`                                                                                  | `{ pineVersion, declaration, tradable, title, inputs[], dryRun }` |
-| `POST /v1/backtest` | `{ source, inputs?, venue, symbol, timeframe, from, to?, tradeFrom?, higherTimeframeFrom?, include? }` | normalized run (below) + `venue`, `window`, `engine`, `timing`    |
+| `POST /v1/backtest` | `{ source, inputs?, venue, symbol, timeframe, from, to?, tradeFrom?, higherTimeframeFrom?, costs?, include? }` | normalized run (below) + `venue`, `window`, `engine`, `timing`, `costs` |
+| `POST /v1/backtest/jobs` | same as `/v1/backtest` | `202 { jobId, status: "queued", createdAt }` |
+| `POST /v1/backtest/jobs/status` | `{ jobId }` | `{ jobId, status, createdAt, startedAt, finishedAt, result?, error? }` |
 
 - `venue`: `pacifica` \| `lighter` \| `binance`. Binance USDT-M perps is the feed behind TradingView's `BINANCE:*.P` charts; it's there for checking results against TradingView.
 - `symbol`: the venue's own symbol (`BTC` on Pacifica and Lighter, `BTCUSDT` on Binance).
@@ -89,6 +91,9 @@ Options: `--venue pacifica|lighter|binance`, `--symbol`, `--timeframe`, `--from`
 - `tradeFrom`: position-opening orders before it are dropped, while indicators still warm up.
 - `higherTimeframeFrom`: where `request.security` series start. The default is 2 years before `from`.
 - `include`: `{ fills: true, plots: false }` by default.
+- `costs`: `{ commissionPct, slippagePct }`, both percent of each fill's notional. Replaces the script's own `strategy()` commission and slippage through PineTS's `.prop` layer; the source is not changed. Pine expresses slippage in ticks, so `slippagePct` becomes ticks at the window's median close; the response's `costs.slippageTicks` says how many. `/v1/run` accepts `costs` too, and they are part of the run's identity.
+
+**Background jobs.** Long windows can outlast a held-open request. `POST /v1/backtest/jobs` starts the same backtest and returns a `jobId` at once; poll `POST /v1/backtest/jobs/status` until `status` is `completed` (with `result`) or `failed` (with `error`). Jobs run on their own worker pool with a longer timeout, so they never delay live `/v1/run` candles. They are held in memory: a restart loses them (status returns `not_found`), and finished jobs expire after the TTL. Settings: `PINE_RUNNER_JOB_WORKERS` (default 1), `PINE_RUNNER_JOB_TIMEOUT_MS` (240000), `PINE_RUNNER_MAX_JOBS` (32), `PINE_RUNNER_JOB_TTL_MS` (900000).
 
 Errors are `{ ok: false, error: { code, message } }`:
 

@@ -6,9 +6,12 @@
 //   GET  /health        unsigned; engine version, pool load, source URL (AGPL §13)
 //   POST /v1/compile    { source, inputs? }                 → CompileResult
 //   POST /v1/backtest   { source, venue, symbol, timeframe, from, ... } → BacktestResult
+//   POST /v1/backtest/jobs          same body as /v1/backtest  → BacktestJobView (queued)
+//   POST /v1/backtest/jobs/status   { jobId }                  → BacktestJobView
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { availableParallelism } from "node:os";
 import { verifyPineRunnerRequest } from "./auth.ts";
+import { BacktestJobs } from "./backtest-jobs.ts";
 import { EngineError } from "./engine/errors.ts";
 import { createVenueMarketFetcher } from "./engine/providers/index.ts";
 import { ENGINE } from "./engine/version.ts";
@@ -21,6 +24,7 @@ import {
   PINE_RUNNER_PATHS,
   parseBacktestRequest,
   parseCompileRequest,
+  parseJobStatusRequest,
   parseRunRequest,
   RequestError,
 } from "./protocol.ts";
@@ -70,6 +74,12 @@ function readConfig() {
     timeoutMs: intFromEnv("PINE_RUNNER_TIMEOUT_MS", 30_000),
     maxHeapMb: intFromEnv("PINE_RUNNER_MAX_HEAP_MB", 512),
     maxQueue: intFromEnv("PINE_RUNNER_MAX_QUEUE", 64),
+    // Background backtests: their own threads, so long windows never delay live
+    // candles, and a longer timeout than synchronous requests.
+    jobWorkers: intFromEnv("PINE_RUNNER_JOB_WORKERS", 1),
+    jobTimeoutMs: intFromEnv("PINE_RUNNER_JOB_TIMEOUT_MS", 240_000),
+    maxJobs: intFromEnv("PINE_RUNNER_MAX_JOBS", 32),
+    jobTtlMs: intFromEnv("PINE_RUNNER_JOB_TTL_MS", 15 * 60_000),
     // Where users can get this program's source (AGPL-3.0 §13).
     sourceUrl: process.env.PINE_RUNNER_SOURCE_URL?.trim() || null,
   };
@@ -85,6 +95,19 @@ const pool = new WorkerPool({
   maxHeapMb: config.maxHeapMb,
   maxQueue: config.maxQueue,
   marketCache,
+});
+
+const jobPool = new WorkerPool({
+  workerUrl: new URL("./worker.mjs", import.meta.url),
+  size: config.jobWorkers,
+  timeoutMs: config.jobTimeoutMs,
+  maxHeapMb: config.maxHeapMb,
+  maxQueue: config.maxJobs,
+  marketCache,
+});
+const backtestJobs = new BacktestJobs((job, hooks) => jobPool.runTimed(job, hooks), {
+  ttlMs: config.jobTtlMs,
+  maxJobs: config.maxJobs,
 });
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
@@ -158,6 +181,8 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
       ok: true,
       engine: ENGINE,
       pool: pool.stats,
+      jobPool: jobPool.stats,
+      jobs: backtestJobs.stats,
       license: "AGPL-3.0-only",
       source: config.sourceUrl,
     });
@@ -193,6 +218,28 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     body = JSON.parse(raw);
   } catch {
     sendError(res, "bad_request", "body is not valid JSON");
+    return;
+  }
+
+  if (path === PINE_RUNNER_PATHS.backtestJobs) {
+    const payload = parseBacktestRequest(body);
+    const target = jobTargetLabel({ kind: "backtest", payload });
+    const started = backtestJobs.start(payload, (settled) => {
+      const outcome = settled.error ? `failed: ${settled.error.code}` : "ok";
+      const ms = (settled.finishedAt ?? 0) - settled.createdAt;
+      console.info(`[pine-runner] job ${settled.jobId} ${target} ${outcome} in ${ms} ms`);
+    });
+    sendJson(res, 202, started);
+    return;
+  }
+  if (path === PINE_RUNNER_PATHS.backtestJobStatus) {
+    const { jobId } = parseJobStatusRequest(body);
+    const job = backtestJobs.get(jobId);
+    if (!job) {
+      sendError(res, "not_found", "no such job; it may have expired or the service restarted");
+      return;
+    }
+    sendJson(res, 200, job);
     return;
   }
 
@@ -267,7 +314,7 @@ server.listen(config.port, () => {
 function shutdown(signal: string): void {
   console.info(`[pine-runner] ${signal}: shutting down`);
   server.close();
-  void pool.close().finally(() => process.exit(0));
+  void Promise.all([pool.close(), jobPool.close()]).finally(() => process.exit(0));
 }
 process.on("SIGTERM", () => shutdown("SIGTERM"));
 process.on("SIGINT", () => shutdown("SIGINT"));

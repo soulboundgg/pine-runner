@@ -136,6 +136,27 @@ describe("backtest", () => {
     expect(slower.metrics.closedTrades).toBeLessThan(base.metrics.closedTrades);
   });
 
+  it("replaces the script's commission and slippage with cost overrides", async () => {
+    const base = await runBacktest(request(), deps);
+    expect(base.costs).toBeNull();
+    expect(base.script.commissionValue ?? 0).toBe(0);
+
+    const costs = { commissionPct: 0.05, slippagePct: 0.02 };
+    const charged = await runBacktest(request({ costs }), deps);
+    expect(charged.costs).toMatchObject(costs);
+    expect(charged.costs?.slippageTicks).toBeGreaterThan(0);
+    expect(charged.script).toMatchObject({ commissionType: "percent", commissionValue: 0.05 });
+    expect(charged.script.slippageTicks).toBe(charged.costs?.slippageTicks);
+    // Same entries and exits, each paying commission and worse fills.
+    expect(charged.metrics.closedTrades).toBe(base.metrics.closedTrades);
+    expect(charged.trades.every((trade) => trade.commission > 0)).toBe(true);
+    expect(charged.metrics.netProfit).toBeLessThan(base.metrics.netProfit);
+
+    // A cached prepared script without overrides keeps the script's own costs.
+    const again = await runBacktest(request(), deps);
+    expect(again.metrics.netProfit).toBe(base.metrics.netProfit);
+  });
+
   it("serves request.security from the provider (Double RSI)", async () => {
     const result = await runBacktest(request({ source: await readDoubleRsi() }), deps);
     expect(result.checks.positionMatchesEngine).toBe(true);

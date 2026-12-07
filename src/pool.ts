@@ -36,6 +36,7 @@ type Pending = {
   id: number;
   job: Job;
   enqueuedAt: number;
+  onStart?: () => void;
   resolve: (result: TimedJobResult) => void;
   reject: (error: Error) => void;
 };
@@ -68,13 +69,21 @@ export class WorkerPool {
     return (await this.runTimed(job)).result;
   }
 
-  runTimed(job: Job): Promise<TimedJobResult> {
+  /** `onStart` runs when a thread picks the job up, after any time in the queue. */
+  runTimed(job: Job, hooks: { onStart?: () => void } = {}): Promise<TimedJobResult> {
     if (this.closed) return Promise.reject(new PoolError("internal", "pool is shut down"));
     if (this.queue.length >= this.options.maxQueue) {
       return Promise.reject(new PoolError("busy", "too many queued jobs; retry later"));
     }
     return new Promise<TimedJobResult>((resolve, reject) => {
-      this.queue.push({ id: this.nextId++, job, enqueuedAt: Date.now(), resolve, reject });
+      this.queue.push({
+        id: this.nextId++,
+        job,
+        enqueuedAt: Date.now(),
+        onStart: hooks.onStart,
+        resolve,
+        reject,
+      });
       this.dispatch();
     });
   }
@@ -130,6 +139,7 @@ export class WorkerPool {
       }, this.options.timeoutMs);
       slot.current = { ...next, queueMs: Math.max(0, now - next.enqueuedAt), timer };
       slot.worker.postMessage({ id: next.id, job: next.job } satisfies JobRequestMessage);
+      next.onStart?.();
     }
   }
 

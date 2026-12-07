@@ -22,11 +22,20 @@ function stableInputsKey(inputs: CompileRequest["inputs"]): string {
   return JSON.stringify(entries);
 }
 
-function preparedScriptKey(source: string, inputs: CompileRequest["inputs"]): string {
+/** strategy() declaration props set by the host, e.g. commission_value. */
+export type DeclarationProps = Record<string, string | number>;
+
+function preparedScriptKey(
+  source: string,
+  inputs: CompileRequest["inputs"],
+  props: DeclarationProps | undefined
+): string {
   return createHash("sha256")
     .update(source)
     .update("\0")
     .update(stableInputsKey(inputs))
+    .update("\0")
+    .update(props ? stableInputsKey(props) : "")
     .digest("hex");
 }
 
@@ -43,8 +52,12 @@ type RawInput = {
   step?: number;
 };
 
-export function prepareScript(source: string, inputs: CompileRequest["inputs"]): Indicator {
-  const key = preparedScriptKey(source, inputs);
+export function prepareScript(
+  source: string,
+  inputs: CompileRequest["inputs"],
+  props?: DeclarationProps
+): Indicator {
+  const key = preparedScriptKey(source, inputs, props);
   const cached = preparedScripts.get(key);
   if (cached) {
     preparedScripts.delete(key);
@@ -57,6 +70,9 @@ export function prepareScript(source: string, inputs: CompileRequest["inputs"]):
   } catch (error) {
     throw classifyScriptError(error, "transpile_failed");
   }
+  // PineTS's public .prop layer: applied on top of the script's own strategy()
+  // arguments at run time. The Pine source is not modified.
+  for (const [name, value] of Object.entries(props ?? {})) indicator.prop[name] = value;
   if (preparedScripts.size >= MAX_PREPARED_SCRIPTS) {
     const oldest = preparedScripts.keys().next().value;
     if (oldest) preparedScripts.delete(oldest);

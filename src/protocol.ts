@@ -11,6 +11,8 @@ export const PINE_RUNNER_PATHS = {
   compile: "/v1/compile",
   backtest: "/v1/backtest",
   run: "/v1/run",
+  backtestJobs: "/v1/backtest/jobs",
+  backtestJobStatus: "/v1/backtest/jobs/status",
 } as const;
 
 export const PINE_RUNNER_TIMESTAMP_HEADER = "x-pine-runner-timestamp";
@@ -22,6 +24,17 @@ export const MAX_BACKTEST_BARS = 50_000;
 // ── Requests ──────────────────────────────────────────────────────────────────
 
 export type InputOverrides = Record<string, string | number | boolean>;
+
+/**
+ * Trading costs that replace the script's own strategy() commission and
+ * slippage, so a backtest charges what the caller's venue charges. Percent of
+ * each fill's notional. Slippage is converted to the market's ticks at the
+ * window's median close, since Pine expresses slippage in ticks.
+ */
+export type CostOverrides = { commissionPct: number; slippagePct: number };
+
+export const MAX_COMMISSION_PCT = 1;
+export const MAX_SLIPPAGE_PCT = 5;
 
 export type CompileRequest = {
   source: string;
@@ -44,6 +57,8 @@ export type BacktestRequest = {
   tradeFrom?: number;
   /** Start of higher-timeframe history for request.security (ms). Default: 2 years before `from`. */
   higherTimeframeFrom?: number;
+  /** Replace the script's commission and slippage. Omitted: the script's own. */
+  costs?: CostOverrides;
   include?: { fills?: boolean; plots?: boolean };
 };
 
@@ -271,6 +286,8 @@ export type BacktestResult = NormalizedRun & {
   timing: { marketDataMs: number; runMs: number; totalMs: number };
   /** The last closed bar of the chart window. */
   lastBar: { openTime: number; close: number } | null;
+  /** The cost overrides applied, with slippage as the ticks Pine used. Null: the script's own. */
+  costs: (CostOverrides & { slippageTicks: number }) | null;
 };
 
 export type RunRequest = Omit<BacktestRequest, "to" | "include"> & {
@@ -378,6 +395,29 @@ function optionalTime(body: Record<string, unknown>, key: string): number | unde
   return value;
 }
 
+function optionalCosts(body: Record<string, unknown>): CostOverrides | undefined {
+  const { costs } = body;
+  if (costs === undefined) return undefined;
+  if (!isRecord(costs)) throw new RequestError("bad_request", "`costs` must be an object");
+  const { commissionPct, slippagePct } = costs;
+  const inRange = (value: unknown, max: number): value is number =>
+    typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= max;
+  if (!inRange(commissionPct, MAX_COMMISSION_PCT) || !inRange(slippagePct, MAX_SLIPPAGE_PCT)) {
+    throw new RequestError(
+      "bad_request",
+      `\`costs\` needs commissionPct 0..${MAX_COMMISSION_PCT} and slippagePct 0..${MAX_SLIPPAGE_PCT} (percent)`
+    );
+  }
+  return { commissionPct, slippagePct };
+}
+
+export function parseJobStatusRequest(body: unknown): { jobId: string } {
+  if (!isRecord(body) || typeof body.jobId !== "string" || !/^[0-9a-f-]{36}$/.test(body.jobId)) {
+    throw new RequestError("bad_request", "`jobId` must be the id a job was started with");
+  }
+  return { jobId: body.jobId };
+}
+
 export function parseCompileRequest(body: unknown): CompileRequest {
   if (!isRecord(body)) throw new RequestError("bad_request", "body must be a JSON object");
   return { source: requireSource(body), inputs: optionalInputs(body) };
@@ -416,6 +456,7 @@ export function parseBacktestRequest(body: unknown): BacktestRequest {
     to,
     tradeFrom: optionalTime(body, "tradeFrom"),
     higherTimeframeFrom: optionalTime(body, "higherTimeframeFrom"),
+    costs: optionalCosts(body),
     include: { fills: include.fills !== false, plots: include.plots === true },
   };
 }
