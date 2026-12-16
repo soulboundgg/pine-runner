@@ -235,17 +235,29 @@ function collectLegs(trades: RankedTrade[]): Leg[] {
  * Within one bar and one price point, entry(T) sorts at rank(T) and exit(T) at
  * rank(T) + 0.5, which gives the real order exit(old) → entry(new) → exit(new),
  * e.g. a reversal whose fresh position is closed on the same open by a stale TP.
+ *
+ * An exit never sorts before the entry of a trade it closes, whatever the prices
+ * suggest: with slippage a market entry fills off the open ("intrabar"), while a
+ * TP already satisfied at the open still fills at the open exactly.
  */
 function sortLegs(legs: Leg[], candles: EngineCandle[], rankByKey: Map<string, number>): Leg[] {
+  const priceRank = (leg: Leg) => PRICE_RANK[classifyPrice(candles[leg.barIndex], leg.price)];
+  const entryOf = new Map<string, Leg>();
+  for (const leg of legs) {
+    if (leg.kind === "entry") for (const key of leg.tradeKeys) entryOf.set(key, leg);
+  }
+  const rankOf = (key: string) => rankByKey.get(key) ?? Number.POSITIVE_INFINITY;
   const sortKey = (leg: Leg) => {
-    const rank = Math.min(
-      ...leg.tradeKeys.map((key) => rankByKey.get(key) ?? Number.POSITIVE_INFINITY)
-    );
-    return {
-      bar: leg.barIndex,
-      price: PRICE_RANK[classifyPrice(candles[leg.barIndex], leg.price)],
-      seq: leg.kind === "entry" ? rank : rank + 0.5,
-    };
+    let price = priceRank(leg);
+    let rank = Math.min(...leg.tradeKeys.map(rankOf));
+    if (leg.kind === "entry") return { bar: leg.barIndex, price, seq: rank };
+    for (const key of leg.tradeKeys) {
+      const entry = entryOf.get(key);
+      if (!entry || entry.barIndex !== leg.barIndex) continue;
+      price = Math.max(price, priceRank(entry));
+      rank = Math.max(rank, rankOf(key));
+    }
+    return { bar: leg.barIndex, price, seq: rank + 0.5 };
   };
   return legs
     .map((leg) => ({ leg, key: sortKey(leg) }))
