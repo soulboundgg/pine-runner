@@ -11,6 +11,7 @@ import {
   timeframeMs,
 } from "../timeframes.ts";
 import type {
+  FundingRate,
   HistoryWindow,
   ISymbolInfo,
   Kline,
@@ -52,10 +53,43 @@ export abstract class VenueProvider implements PineProvider {
     symbol: string,
     timeframe: string,
     from: number,
-    to: number
+    to: number,
+    live?: boolean
   ): Promise<Bar[]>;
 
   protected abstract fetchMarket(symbol: string): Promise<MarketSpec>;
+
+  protected readonly blockBars: number = 480;
+  readonly maxBlocks: number = 30;
+
+  /** Waits while the venue's rate limit is needed by live runs. */
+  protected spareCapacity(): Promise<void> {
+    return Promise.resolve();
+  }
+
+  async loadRawBlock(symbol: string, timeframe: string, from: number, to: number): Promise<Bar[]> {
+    await this.spareCapacity();
+    return this.fetchTimeframe(symbol, timeframe, from, to);
+  }
+
+  /** The finest timeframe whose blocks cover the window, at least three candles to a chart candle. */
+  finerTimeframe(chartTimeframe: string, windowMs: number): string | null {
+    const chartStep = timeframeMs(chartTimeframe);
+    const steps = this.nativeTimeframes
+      .map((timeframe) => ({ timeframe, ms: timeframeMs(timeframe) }))
+      .filter(({ ms }) => ms * 3 <= chartStep && chartStep % ms === 0)
+      .sort((a, b) => a.ms - b.ms);
+    const covering = steps.find(({ ms }) => windowMs <= ms * this.blockBars * this.maxBlocks);
+    return (covering ?? steps.at(-1))?.timeframe ?? null;
+  }
+
+  protected fetchFunding(
+    _symbol: string,
+    _from: number,
+    _to: number
+  ): Promise<FundingRate[] | null> {
+    return Promise.resolve(null);
+  }
 
   configure(): void {}
 
@@ -92,14 +126,46 @@ export abstract class VenueProvider implements PineProvider {
     symbol: string,
     timeframe: string,
     from: number,
-    to: number
+    to: number,
+    live?: boolean
   ): Promise<Bar[]> {
     const canonical = canonicalTimeframe(timeframe) ?? timeframe;
-    return this.fetchTimeframe(symbol, canonical, from, to);
+    return this.fetchTimeframe(symbol, canonical, from, to, live);
   }
 
   loadRawMarket(symbol: string): Promise<MarketSpec> {
     return this.fetchMarket(symbol);
+  }
+
+  loadRawFunding(symbol: string, from: number, to: number): Promise<FundingRate[] | null> {
+    return this.fetchFunding(symbol, from, to);
+  }
+
+  getFunding(tickerId: string, from: number, to: number): Promise<FundingRate[] | null> {
+    const symbol = symbolFromTickerId(tickerId);
+    if (!this.sharedCache) return this.fetchFunding(symbol, from, to);
+    return this.sharedCache.getFunding(this.venue as Venue, symbol, from, to);
+  }
+
+  async getBarBlock(tickerId: string, timeframe: string, atMs: number): Promise<Bar[]> {
+    const started = Date.now();
+    const symbol = symbolFromTickerId(tickerId);
+    const span = this.blockBars * timeframeMs(timeframe);
+    const from = Math.floor(atMs / span) * span;
+    const to = Math.min(from + span, this.window.until);
+    const { bars, hit } = this.sharedCache
+      ? await this.sharedCache.getBarBlock(this.venue as Venue, symbol, timeframe, from, to)
+      : { bars: await this.loadRawBlock(symbol, timeframe, from, to), hit: false };
+    this.stats.requests.push({
+      symbol,
+      timeframe,
+      from,
+      to,
+      bars: bars.length,
+      ms: Date.now() - started,
+      cached: hit,
+    });
+    return bars;
   }
 
   private historyFrom(timeframe: string): number {
@@ -119,9 +185,10 @@ export abstract class VenueProvider implements PineProvider {
   ): Promise<Kline[]> {
     const started = Date.now();
     const step = timeframeMs(timeframe);
+    const live = this.window.requireCompleteHistory;
     const { bars: raw, hit } = this.sharedCache
-      ? await this.sharedCache.getBars(this.venue as Venue, symbol, timeframe, from, to)
-      : { bars: await this.fetchTimeframe(symbol, timeframe, from, to), hit: false };
+      ? await this.sharedCache.getBars(this.venue as Venue, symbol, timeframe, from, to, live)
+      : { bars: await this.fetchTimeframe(symbol, timeframe, from, to, live), hit: false };
     const byTime = new Map<number, Bar>();
     for (const bar of raw) {
       if (bar.openTime < from) continue;
@@ -173,15 +240,16 @@ export abstract class VenueProvider implements PineProvider {
     symbol: string,
     timeframe: string,
     from: number,
-    to: number
+    to: number,
+    live?: boolean
   ): Promise<Bar[]> {
     if (this.nativeTimeframes.includes(timeframe)) {
-      return this.fetchBars(symbol, timeframe, from, to);
+      return this.fetchBars(symbol, timeframe, from, to, live);
     }
     const source = this.sourceTimeframe(timeframe);
     if (!source) throw new Error(`${this.venue}: no ${timeframe} candles`);
     const start = firstBarOpenFrom(timeframe, from);
-    const bars = await this.fetchBars(symbol, source, start, to);
+    const bars = await this.fetchBars(symbol, source, start, to, live);
     return aggregateBars(bars, timeframe);
   }
 
@@ -300,7 +368,8 @@ const MAX_BACKOFF_MS = 8_000;
 const MAX_ANNOUNCED_WAIT_MS = 60_000;
 const REQUEST_TIMEOUT_MS = 15_000;
 
-const isRetryable = (status: number) => status === 429 || status >= 500;
+// Lighter answers 405 as well as 429 over its limit.
+const isRetryable = (status: number) => status === 429 || status === 405 || status >= 500;
 
 /** Seconds until reset from `Retry-After` or the IETF `RateLimit` header (`"credits";r=0;t=41`). */
 function announcedWaitMs(response: Response): number | null {
@@ -327,7 +396,8 @@ function backoffMs(response: Response | null, attempt: number): number {
 export async function fetchJson<T>(
   url: string,
   venue: string,
-  headers: Record<string, string> = {}
+  headers: Record<string, string> = {},
+  onResponse?: (response: Response) => void
 ): Promise<T> {
   const path = new URL(url).pathname;
   for (let attempt = 1; ; attempt += 1) {
@@ -346,6 +416,7 @@ export async function fetchJson<T>(
       await sleep(backoffMs(null, attempt));
       continue;
     }
+    onResponse?.(response);
     if (response.ok) return (await response.json()) as T;
     if (!isRetryable(response.status) || attempt >= MAX_ATTEMPTS) {
       const body = await response.text().catch(() => "");
@@ -356,6 +427,6 @@ export async function fetchJson<T>(
   }
 }
 
-function sleep(ms: number): Promise<void> {
+export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }

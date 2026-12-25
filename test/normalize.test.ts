@@ -117,6 +117,61 @@ function run() {
 }
 
 describe("normalizeStrategyRun", () => {
+  // Slippage moves a market fill off the bar's open, while a take-profit that the
+  // open already satisfies still fills at the open exactly.
+  it("keeps a same-bar exit behind its own entry when slippage moves the entry off the open", () => {
+    const bars = [
+      { openTime: 0, open: 100, close: 100 },
+      { openTime: 1, open: 110, close: 109 },
+    ];
+    const trade = { entry_time: 0, status: "closed" as const };
+    const ctx: EngineContext = {
+      strategy: {
+        initial_capital: 1000,
+        position_size: 0,
+        closedtrades: [
+          {
+            ...trade,
+            id: "trade_0",
+            entry_id: "Long",
+            entry_price: 100.1,
+            entry_bar_index: 0,
+            exit_id: "Short",
+            exit_price: 109.89,
+            exit_bar_index: 1,
+            exit_time: 1,
+            size: 1,
+          },
+          {
+            ...trade,
+            id: "trade_1",
+            entry_id: "Short",
+            entry_price: 109.89,
+            entry_bar_index: 1,
+            entry_time: 1,
+            exit_id: "Exit",
+            exit_price: 110,
+            exit_bar_index: 1,
+            exit_time: 1,
+            size: -2,
+          },
+        ],
+        opentrades: [],
+      },
+    };
+    const result = normalizeStrategyRun(
+      { ctx, candles: bars, symbol: "LIGHTER:BTC", timeframe: "15" },
+      {}
+    );
+    expect(result.checks).toEqual({ positionMatchesEngine: true, exitsOnlyReduce: true });
+    expect(result.fills?.map((fill) => `${fill.kind}:${fill.orderId}`)).toEqual([
+      "entry:Long",
+      "exit:Short",
+      "entry:Short",
+      "exit:Exit",
+    ]);
+  });
+
   it("orders same-bar fills exit(old) → entry(new) → exit(new) and passes its self-checks", () => {
     const result = run();
     const bar3 = (result.fills ?? []).filter((fill) => fill.barIndex === 3);

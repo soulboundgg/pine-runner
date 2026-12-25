@@ -10,11 +10,16 @@ import {
 } from "../protocol.ts";
 import { type DeclarationProps, prepareScript } from "./compile.ts";
 import { classifyScriptError, EngineError } from "./errors.ts";
+import { withIntrabarFills } from "./intrabar.ts";
 import { type EngineCandle, type EngineContext, normalizeStrategyRun } from "./normalize.ts";
+import type { VenueProvider } from "./providers/base.ts";
 import { type ProviderFactory, venueProvider } from "./providers/index.ts";
+import type { FundingRate } from "./providers/types.ts";
 import { lastClosedBarOpen, timeframeMs } from "./timeframes.ts";
 import { withTradeWindow } from "./trade-window.ts";
+import { FundingIndex, priceMarks } from "./valuation.ts";
 import { ENGINE, requireSupportedPineVersion } from "./version.ts";
+import { within } from "./within.ts";
 
 const DEFAULT_HTF_LOOKBACK_MS = 730 * 24 * 3_600_000;
 
@@ -22,7 +27,14 @@ export type BacktestDeps = {
   providerFactory?: ProviderFactory;
   now?: () => number;
   requireCompleteHistory?: boolean;
+  budgets?: DataBudgets;
 };
+
+/** How long a backtest waits for its candles, and for data it can do without. */
+export type DataBudgets = { historyMs: number; optionalMs: number };
+
+const DEFAULT_BUDGETS: DataBudgets = { historyMs: 10 * 60_000, optionalMs: 15_000 };
+const HOUR_MS = 3_600_000;
 
 function medianClose(chart: ReadonlyArray<{ close: number }>): number {
   const closes = chart
@@ -55,6 +67,26 @@ export function costDeclarationProps(
   };
 }
 
+/** Null when the venue can't answer: funding is optional and must not fail the run. */
+async function loadFunding(
+  provider: VenueProvider,
+  tickerId: string,
+  from: number,
+  to: number
+): Promise<FundingRate[] | null> {
+  try {
+    return await provider.getFunding(tickerId, from, to);
+  } catch (error) {
+    console.warn(`[pine-runner] no funding for ${tickerId}:`, String(error));
+    return null;
+  }
+}
+
+function findLastGapEnd(chart: ReadonlyArray<{ openTime: number }>, step: number): number | null {
+  const after = chart.findLast((bar, i) => i > 0 && bar.openTime - step !== chart[i - 1]?.openTime);
+  return after?.openTime ?? null;
+}
+
 export async function runBacktest(
   request: BacktestRequest,
   deps: BacktestDeps = {}
@@ -80,13 +112,26 @@ export async function runBacktest(
     until,
   });
   const tickerId = `${request.venue.toUpperCase()}:${request.symbol}`;
+  const budgets = deps.budgets ?? DEFAULT_BUDGETS;
+  const tradeFrom = Math.max(request.from, request.tradeFrom ?? request.from);
+  const fundingRates = request.funding ? loadFunding(provider, tickerId, tradeFrom, until) : null;
 
   // Load the chart series and market spec first, so venue errors are reported as
   // market-data errors rather than script errors. PineTS reuses the cached bars.
   let chart: Awaited<ReturnType<typeof provider.getMarketData>>;
   let mintick = 0;
   try {
-    chart = await provider.getMarketData(tickerId, request.timeframe);
+    const loading = provider.getMarketData(tickerId, request.timeframe);
+    const loaded = deps.requireCompleteHistory
+      ? await loading
+      : await within(loading, budgets.historyMs);
+    if (!loaded) {
+      throw new EngineError(
+        "history_loading",
+        `price history for ${tickerId} is still loading; try again in a minute`
+      );
+    }
+    chart = loaded;
     if (deps.requireCompleteHistory && (!chart.length || chart.at(-1)?.openTime !== until - step)) {
       throw new EngineError("candle_not_ready", "the requested candle is not published yet");
     }
@@ -110,7 +155,11 @@ export async function runBacktest(
     );
   }
 
-  const applied = request.costs ? costDeclarationProps(request.costs, chart, mintick) : null;
+  // Live runs price slippage over their whole history: that is their identity.
+  const priced = deps.requireCompleteHistory
+    ? chart
+    : chart.filter((bar) => bar.openTime >= tradeFrom);
+  const applied = request.costs ? costDeclarationProps(request.costs, priced, mintick) : null;
   const indicator = prepareScript(request.source, request.inputs, applied?.props);
   if (indicator.getDeclarationType() !== "strategy") {
     throw new EngineError(
@@ -119,21 +168,38 @@ export async function runBacktest(
     );
   }
 
+  const intrabarOptions = request.intrabar
+    ? {
+        chartTimeframe: request.timeframe,
+        timeframe: provider.finerTimeframe(request.timeframe, until - tradeFrom),
+        load: (timeframe: string, at: number) => provider.getBarBlock(tickerId, timeframe, at),
+        maxBlocks: provider.maxBlocks,
+        budgetMs: budgets.optionalMs,
+      }
+    : null;
   let ctx: EngineContext & { marketData?: EngineCandle[] };
+  let intrabar: BacktestResult["intrabar"];
   try {
-    const run = await withTradeWindow(request.tradeFrom ?? null, () =>
-      new PineTS(provider, tickerId, request.timeframe, undefined, request.from, until).run(
-        indicator
+    const run = await withIntrabarFills(intrabarOptions, () =>
+      withTradeWindow(request.tradeFrom ?? null, () =>
+        new PineTS(provider, tickerId, request.timeframe, undefined, request.from, until).run(
+          indicator
+        )
       )
     );
-    ctx = run as unknown as EngineContext & { marketData?: EngineCandle[] };
+    ctx = run.value as unknown as EngineContext & { marketData?: EngineCandle[] };
+    intrabar = run.stats;
   } catch (error) {
     throw classifyScriptError(error, "runtime_failed");
   }
 
   const normalized = normalizeStrategyRun(
     { ctx, candles: ctx.marketData ?? [], symbol: tickerId, timeframe: request.timeframe },
-    { includeFills: request.include?.fills, includePlots: request.include?.plots }
+    {
+      includeFills: request.include?.fills,
+      includePlots: request.include?.plots,
+      plotsFrom: request.tradeFrom,
+    }
   );
   if (!normalized.checks.positionMatchesEngine || !normalized.checks.exitsOnlyReduce) {
     throw new EngineError(
@@ -141,6 +207,20 @@ export async function runBacktest(
       `normalized fills disagree with the engine: ${JSON.stringify(normalized.checks)}`
     );
   }
+
+  const candles = ctx.marketData ?? [];
+  const rates = fundingRates && (await within(fundingRates, budgets.optionalMs));
+  const funding = rates && new FundingIndex(rates, candles, step);
+  const withFunding = <T extends { entryTime: number }>(trade: T, exitTime: number | null): T =>
+    funding
+      ? {
+          ...trade,
+          fundingIndex: {
+            entry: funding.at(trade.entryTime),
+            exit: funding.at(exitTime ?? until),
+          },
+        }
+      : trade;
 
   const marketDataMs = provider.stats.requests.reduce((sum, entry) => sum + entry.ms, 0);
   const totalMs = Date.now() - started;
@@ -160,5 +240,14 @@ export async function runBacktest(
     costs:
       request.costs && applied ? { ...request.costs, slippageTicks: applied.slippageTicks } : null,
     ...normalized,
+    trades: normalized.trades.map((trade) => withFunding(trade, trade.exitTime)),
+    openTrades: normalized.openTrades.map((trade) => withFunding(trade, null)),
+    marks: priceMarks(candles, request.timeframe, tradeFrom, funding),
+    funding: funding && {
+      payments: funding.payments,
+      expected: Math.floor(until / HOUR_MS) - Math.floor(tradeFrom / HOUR_MS),
+    },
+    intrabar,
+    lastGapEnd: findLastGapEnd(chart, step),
   };
 }

@@ -37,8 +37,11 @@ export function createVenueMarketFetcher(): MarketDataFetcher {
     binance: new BinancePerpProvider(placeholderWindow),
   };
   return {
-    fetchBars: (venue, symbol, timeframe, from, to) =>
-      providers[venue].loadRawTimeframeBars(symbol, timeframe, from, to),
+    fetchBars: (venue, symbol, timeframe, from, to, live) =>
+      providers[venue].loadRawTimeframeBars(symbol, timeframe, from, to, live),
+    fetchBarBlock: (venue, symbol, timeframe, from, to) =>
+      providers[venue].loadRawBlock(symbol, timeframe, from, to),
     fetchMarket: (venue, symbol) => providers[venue].loadRawMarket(symbol),
+    fetchFunding: (venue, symbol, from, to) => providers[venue].loadRawFunding(symbol, from, to),
   };
 }

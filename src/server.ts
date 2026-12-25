@@ -12,6 +12,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { availableParallelism } from "node:os";
 import { verifyPineRunnerRequest } from "./auth.ts";
 import { BacktestJobs } from "./backtest-jobs.ts";
+import type { DataBudgets } from "./engine/backtest.ts";
 import { EngineError } from "./engine/errors.ts";
 import { createVenueMarketFetcher } from "./engine/providers/index.ts";
 import { ENGINE } from "./engine/version.ts";
@@ -47,6 +48,7 @@ const STATUS: Record<ErrorCode, number> = {
   market_data_failed: 502,
   self_check_failed: 500,
   candle_not_ready: 425,
+  history_loading: 503,
   internal: 500,
 };
 
@@ -85,6 +87,11 @@ function readConfig() {
   };
 }
 
+/** Leaves time to run the script before `timeoutMs`. */
+function dataBudgets(timeoutMs: number): DataBudgets {
+  return { historyMs: timeoutMs * 0.5, optionalMs: timeoutMs * 0.3 };
+}
+
 const config = readConfig();
 const runCache = new RunCache();
 const marketCache = new MarketDataCache(createVenueMarketFetcher());
@@ -95,6 +102,7 @@ const pool = new WorkerPool({
   maxHeapMb: config.maxHeapMb,
   maxQueue: config.maxQueue,
   marketCache,
+  budgets: dataBudgets(config.timeoutMs),
 });
 
 const jobPool = new WorkerPool({
@@ -104,6 +112,7 @@ const jobPool = new WorkerPool({
   maxHeapMb: config.maxHeapMb,
   maxQueue: config.maxJobs,
   marketCache,
+  budgets: dataBudgets(config.jobTimeoutMs),
 });
 const backtestJobs = new BacktestJobs((job, hooks) => jobPool.runTimed(job, hooks), {
   ttlMs: config.jobTtlMs,

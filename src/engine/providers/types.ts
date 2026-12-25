@@ -35,6 +35,9 @@ export type HistoryWindow = {
   until: number;
 };
 
+/** `rate` is the share of notional a long pays a short. */
+export type FundingRate = { time: number; rate: number };
+
 /** PineTS's provider interface (footprint data is optional and not served). */
 export type PineProvider = IProvider;
 
