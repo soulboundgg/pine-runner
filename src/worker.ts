@@ -3,9 +3,10 @@
 // thread when a job runs past its timeout or memory cap, since a synchronous
 // runaway script cannot be interrupted from inside its own thread.
 import { type MessagePort, parentPort, workerData } from "node:worker_threads";
-import { type BacktestDeps, runBacktest } from "./engine/backtest.ts";
+import { type BacktestDeps, type DataBudgets, runBacktest } from "./engine/backtest.ts";
 import { compileScript } from "./engine/compile.ts";
 import { EngineError } from "./engine/errors.ts";
+import { assertIntrabarSupported } from "./engine/intrabar.ts";
 import type { VenueProvider } from "./engine/providers/base.ts";
 import { createVenueProviderWithCache } from "./engine/providers/index.ts";
 import { runPine } from "./engine/run.ts";
@@ -15,15 +16,16 @@ import { createPortMarketCache } from "./market-cache.ts";
 import { RequestError } from "./protocol.ts";
 
 assertTradeWindowSupported();
+assertIntrabarSupported();
 
 if (!parentPort) throw new Error("worker.ts must run as a worker thread");
 const port = parentPort;
 
-const portFromHost =
-  workerData && typeof workerData === "object"
-    ? (workerData as { marketCachePort?: MessagePort }).marketCachePort
-    : undefined;
-const sharedCache = portFromHost ? createPortMarketCache(portFromHost) : undefined;
+const { marketCachePort, budgets } = (workerData ?? {}) as {
+  marketCachePort?: MessagePort;
+  budgets?: DataBudgets;
+};
+const sharedCache = marketCachePort ? createPortMarketCache(marketCachePort) : undefined;
 const baseFactory = createVenueProviderWithCache(sharedCache);
 
 async function runJob(job: Job): Promise<{ result: JobResult; meta: JobRunMeta }> {
@@ -43,6 +45,7 @@ async function runJob(job: Job): Promise<{ result: JobResult; meta: JobRunMeta }
   }
   const providers: VenueProvider[] = [];
   const deps: BacktestDeps = {
+    budgets,
     providerFactory: (venue, window) => {
       const provider = baseFactory(venue, window);
       providers.push(provider);

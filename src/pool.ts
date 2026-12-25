@@ -3,6 +3,7 @@
 // timeout (or a thread that dies, e.g. out of memory) gets its thread terminated
 // and replaced; the caller receives a `timeout` / `internal` error.
 import { MessageChannel, Worker } from "node:worker_threads";
+import type { DataBudgets } from "./engine/backtest.ts";
 import type {
   Job,
   JobRequestMessage,
@@ -30,6 +31,7 @@ export type PoolOptions = {
   maxHeapMb: number;
   maxQueue: number;
   marketCache?: SharedMarketCache;
+  budgets?: DataBudgets;
 };
 
 type Pending = {
@@ -106,10 +108,12 @@ export class WorkerPool {
     const workerOptions: ConstructorParameters<typeof Worker>[1] = {
       resourceLimits: { maxOldGenerationSizeMb: this.options.maxHeapMb },
     };
+    const { budgets } = this.options;
+    workerOptions.workerData = { budgets };
     if (this.options.marketCache) {
       const { port1, port2 } = new MessageChannel();
       closePort = attachMarketCacheHost(port1, this.options.marketCache);
-      workerOptions.workerData = { marketCachePort: port2 };
+      workerOptions.workerData = { budgets, marketCachePort: port2 };
       workerOptions.transferList = [port2];
     }
     const worker = new Worker(this.options.workerUrl, workerOptions);

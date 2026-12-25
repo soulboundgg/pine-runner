@@ -4,7 +4,7 @@
 // (venue, symbol), fetching only missing head/tail ranges on subsequent runs.
 import type { MessagePort } from "node:worker_threads";
 import type { Bar } from "./engine/providers/base.ts";
-import type { MarketSpec, Venue } from "./engine/providers/types.ts";
+import type { FundingRate, MarketSpec, Venue } from "./engine/providers/types.ts";
 import {
   barOpenAt,
   canonicalTimeframe,
@@ -23,17 +23,35 @@ export interface SharedMarketCache {
     symbol: string,
     timeframe: string,
     from: number,
+    to: number,
+    live?: boolean
+  ): Promise<CachedBarsResult>;
+  /** Unlike `getBars`, two distant blocks never fetch the bars between them. */
+  getBarBlock(
+    venue: Venue,
+    symbol: string,
+    timeframe: string,
+    from: number,
     to: number
   ): Promise<CachedBarsResult>;
   getMarket(venue: Venue, symbol: string): Promise<MarketSpec>;
+  getFunding(venue: Venue, symbol: string, from: number, to: number): Promise<FundingRate[] | null>;
 }
 
 export type MarketCacheRpcPayload =
   | {
-      op: "bars";
+      op: "bars" | "barBlock";
       venue: Venue;
       symbol: string;
       timeframe: string;
+      from: number;
+      to: number;
+      live?: boolean;
+    }
+  | {
+      op: "funding";
+      venue: Venue;
+      symbol: string;
       from: number;
       to: number;
     }
@@ -46,7 +64,7 @@ export type MarketCacheRpcPayload =
 export type MarketCacheRpcRequest = MarketCacheRpcPayload & { reqId: number };
 
 export type MarketCacheRpcResponse =
-  | { reqId: number; ok: true; value: CachedBarsResult | MarketSpec }
+  | { reqId: number; ok: true; value: CachedBarsResult | MarketSpec | FundingRate[] | null }
   | { reqId: number; ok: false; message: string };
 
 type SeriesEntry = {
@@ -54,6 +72,7 @@ type SeriesEntry = {
   to: number;
   bars: Bar[];
   updatedAt: number;
+  loadedAt: number;
   bytes: number;
 };
 
@@ -62,15 +81,31 @@ type MarketEntry = {
   expiresAt: number;
 };
 
+type FundingEntry = { from: number; to: number; rates: FundingRate[]; retryAt?: number };
+
 export type MarketDataFetcher = {
   fetchBars(
     venue: Venue,
     symbol: string,
     timeframe: string,
     from: number,
-    to: number
+    to: number,
+    live?: boolean
   ): Promise<Bar[]>;
   fetchMarket(venue: Venue, symbol: string): Promise<MarketSpec>;
+  fetchBarBlock?(
+    venue: Venue,
+    symbol: string,
+    timeframe: string,
+    from: number,
+    to: number
+  ): Promise<Bar[]>;
+  fetchFunding?(
+    venue: Venue,
+    symbol: string,
+    from: number,
+    to: number
+  ): Promise<FundingRate[] | null>;
 };
 
 export type MarketDataCacheOptions = {
@@ -80,7 +115,14 @@ export type MarketDataCacheOptions = {
   marketTtlMs?: number;
 };
 
+const BLOCK_SETTLED_MS = 5 * 60_000;
+const FUNDING_SETTLED_MS = 15 * 60_000;
+const FUNDING_RETRY_MS = 60_000;
+// Venues can still correct candles newer than this.
+const SERIES_SETTLED_MS = 24 * 60 * 60_000;
+const GAP_RECHECK_MS = 24 * 60 * 60_000;
 const BYTES_PER_BAR = 96;
+const LIVE_PREFIX = "live:";
 
 function mergeBars(existing: readonly Bar[], incoming: readonly Bar[]): Bar[] {
   const byTime = new Map<number, Bar>();
@@ -91,6 +133,10 @@ function mergeBars(existing: readonly Bar[], incoming: readonly Bar[]): Bar[] {
 
 function sliceBars(bars: readonly Bar[], from: number, to: number, step: number): Bar[] {
   return bars.filter((bar) => bar.openTime >= from && bar.openTime + step <= to);
+}
+
+function sliceFunding(rates: readonly FundingRate[], from: number, to: number): FundingRate[] {
+  return rates.filter((entry) => entry.time > from && entry.time <= to);
 }
 
 /**
@@ -107,9 +153,29 @@ function coveredEnd(bars: readonly Bar[], timeframe: string, from: number, to: n
   return Math.min(to, last.openTime + step);
 }
 
+/** What an expired series can keep, or null to load it again. */
+function settledPart(
+  entry: SeriesEntry,
+  timeframe: string,
+  now: number,
+  live: boolean
+): SeriesEntry | null {
+  const step = timeframeMs(timeframe);
+  const to = Math.min(entry.to, barOpenAt(timeframe, now - SERIES_SETTLED_MS));
+  const bars = sliceBars(entry.bars, entry.from, to, step);
+  const first = bars[0];
+  const last = bars.at(-1);
+  if (!first || !last || last.openTime + step < to) return null;
+  const hasGap = bars.length !== (last.openTime - first.openTime) / step + 1;
+  // Venues have permanent holes from old outages, but a live run can't start with one.
+  if (hasGap && (live || now - entry.loadedAt >= GAP_RECHECK_MS)) return null;
+  return { ...entry, to, bars };
+}
+
 export class MarketDataCache implements SharedMarketCache {
   private readonly series = new Map<string, SeriesEntry>();
   private readonly markets = new Map<string, MarketEntry>();
+  private readonly funding = new Map<string, FundingEntry>();
   private readonly locks = new Map<string, Promise<unknown>>();
   private totalBytes = 0;
 
@@ -122,13 +188,29 @@ export class MarketDataCache implements SharedMarketCache {
     private readonly fetcher: MarketDataFetcher,
     options: MarketDataCacheOptions = {}
   ) {
-    this.maxSeries = options.maxSeries ?? 128;
-    this.maxBytes = options.maxBytes ?? 32 * 1024 * 1024;
+    this.maxSeries = options.maxSeries ?? 1024;
+    this.maxBytes = options.maxBytes ?? 64 * 1024 * 1024;
     this.seriesTtlMs = options.seriesTtlMs ?? 600_000;
     this.marketTtlMs = options.marketTtlMs ?? 300_000;
   }
 
+  /** Live runs have their own series, so they never wait for a backtest's long history. */
   async getBars(
+    venue: Venue,
+    symbol: string,
+    timeframe: string,
+    from: number,
+    to: number,
+    live = false
+  ): Promise<CachedBarsResult> {
+    const canonical = canonicalTimeframe(timeframe) ?? timeframe;
+    const key = `${live ? LIVE_PREFIX : "bars:"}${venue}:${symbol}:${canonical}`;
+    return this.withLock(key, () =>
+      this.loadSeries(key, { venue, symbol, timeframe: canonical, live }, from, to)
+    );
+  }
+
+  async getBarBlock(
     venue: Venue,
     symbol: string,
     timeframe: string,
@@ -136,8 +218,59 @@ export class MarketDataCache implements SharedMarketCache {
     to: number
   ): Promise<CachedBarsResult> {
     const canonical = canonicalTimeframe(timeframe) ?? timeframe;
-    const key = `bars:${venue}:${symbol}:${canonical}`;
-    return this.withLock(key, () => this.loadSeries(key, venue, symbol, canonical, from, to));
+    const key = `block:${venue}:${symbol}:${canonical}:${from}`;
+    return this.withLock(key, async () => {
+      const cached = this.series.get(key);
+      if (cached && to <= cached.to) {
+        this.touchSeries(key, cached);
+        return { bars: sliceBars(cached.bars, from, to, timeframeMs(canonical)), hit: true };
+      }
+      const fetched = this.fetcher.fetchBarBlock
+        ? await this.fetcher.fetchBarBlock(venue, symbol, canonical, from, to)
+        : await this.fetcher.fetchBars(venue, symbol, canonical, from, to);
+      const bars = mergeBars([], fetched);
+      // A quiet minute has no candle, so a block can end without one and still be whole.
+      const settled = Date.now() - to >= BLOCK_SETTLED_MS;
+      this.putSeries(key, {
+        from,
+        to: settled ? to : coveredEnd(bars, canonical, from, to),
+        bars,
+        updatedAt: Date.now(),
+        loadedAt: Date.now(),
+        bytes: bars.length * BYTES_PER_BAR,
+      });
+      return { bars, hit: false };
+    });
+  }
+
+  async getFunding(
+    venue: Venue,
+    symbol: string,
+    from: number,
+    to: number
+  ): Promise<FundingRate[] | null> {
+    const key = `funding:${venue}:${symbol}`;
+    return this.withLock(key, async () => {
+      const cached = this.funding.get(key);
+      const covered = cached && from >= cached.from;
+      if (covered && to <= cached.to) return sliceFunding(cached.rates, from, to);
+      if (cached?.retryAt && Date.now() < cached.retryAt) return null;
+      const fetchFrom = covered ? cached.to : from;
+      try {
+        const fetched = await this.fetcher.fetchFunding?.(venue, symbol, fetchFrom, to);
+        if (!fetched) return null;
+        const rates = covered ? [...cached.rates, ...fetched] : fetched;
+        // The latest payment may not be published yet.
+        const settled = Date.now() - to >= FUNDING_SETTLED_MS;
+        const known = settled ? to : Math.min(to, rates.at(-1)?.time ?? from);
+        this.funding.set(key, { from: covered ? cached.from : from, to: known, rates });
+        return sliceFunding(rates, from, to);
+      } catch (error) {
+        const kept = cached ?? { from, to: from, rates: [] };
+        this.funding.set(key, { ...kept, retryAt: Date.now() + FUNDING_RETRY_MS });
+        throw error;
+      }
+    });
   }
 
   async getMarket(venue: Venue, symbol: string): Promise<MarketSpec> {
@@ -156,21 +289,20 @@ export class MarketDataCache implements SharedMarketCache {
 
   private async loadSeries(
     key: string,
-    venue: Venue,
-    symbol: string,
-    timeframe: string,
+    series: { venue: Venue; symbol: string; timeframe: string; live: boolean },
     from: number,
     to: number
   ): Promise<CachedBarsResult> {
+    const { venue, symbol, timeframe, live } = series;
+    const fetchBars = (start: number, end: number) =>
+      this.fetcher.fetchBars(venue, symbol, timeframe, start, end, live);
     const step = timeframeMs(timeframe);
     if (to <= from) return { bars: [], hit: true };
 
     const now = Date.now();
     const existing = this.series.get(key);
-    const fresh = existing && now - existing.updatedAt <= this.seriesTtlMs ? existing : null;
-    if (existing && !fresh) {
-      this.deleteSeries(key);
-    }
+    const expired = existing && now - existing.updatedAt > this.seriesTtlMs;
+    const fresh = expired ? settledPart(existing, timeframe, now, live) : existing;
 
     if (fresh && from >= fresh.from && to <= fresh.to) {
       this.touchSeries(key, fresh);
@@ -182,19 +314,19 @@ export class MarketDataCache implements SharedMarketCache {
     let nextTo = fresh ? fresh.to : from;
 
     if (!fresh) {
-      const fetched = await this.fetcher.fetchBars(venue, symbol, timeframe, from, to);
+      const fetched = await fetchBars(from, to);
       mergedBars = mergeBars([], fetched);
       nextFrom = from;
       nextTo = coveredEnd(mergedBars, timeframe, from, to);
     } else {
       if (from < fresh.from) {
         const headTo = Math.min(to, fresh.from + step);
-        const head = await this.fetcher.fetchBars(venue, symbol, timeframe, from, headTo);
+        const head = await fetchBars(from, headTo);
         mergedBars = mergeBars(mergedBars, head);
         nextFrom = from;
         if (to > fresh.to) {
           const tailFrom = Math.max(from, barOpenAt(timeframe, fresh.to) - step);
-          const tail = await this.fetcher.fetchBars(venue, symbol, timeframe, tailFrom, to);
+          const tail = await fetchBars(tailFrom, to);
           mergedBars = mergeBars(mergedBars, tail);
           nextTo = coveredEnd(mergedBars, timeframe, from, to);
         } else {
@@ -202,7 +334,7 @@ export class MarketDataCache implements SharedMarketCache {
         }
       } else if (to > fresh.to) {
         const tailFrom = Math.max(from, barOpenAt(timeframe, fresh.to) - step);
-        const tail = await this.fetcher.fetchBars(venue, symbol, timeframe, tailFrom, to);
+        const tail = await fetchBars(tailFrom, to);
         mergedBars = mergeBars(mergedBars, tail);
         nextTo = Math.max(fresh.to, coveredEnd(mergedBars, timeframe, nextFrom, to));
       }
@@ -214,6 +346,7 @@ export class MarketDataCache implements SharedMarketCache {
         to: nextTo,
         bars: mergedBars,
         updatedAt: Date.now(),
+        loadedAt: fresh?.loadedAt ?? Date.now(),
         bytes: mergedBars.length * BYTES_PER_BAR,
       });
     }
@@ -237,12 +370,18 @@ export class MarketDataCache implements SharedMarketCache {
     this.deleteSeries(key);
     if (entry.bytes > this.maxBytes) return;
     while (this.series.size >= this.maxSeries || this.totalBytes + entry.bytes > this.maxBytes) {
-      const oldestKey = this.series.keys().next().value;
+      const oldestKey = this.oldestSeries();
       if (!oldestKey) break;
       this.deleteSeries(oldestKey);
     }
     this.series.set(key, entry);
     this.totalBytes += entry.bytes;
+  }
+
+  /** Backtests give up their candles before any live run does. */
+  private oldestSeries(): string | undefined {
+    for (const key of this.series.keys()) if (!key.startsWith(LIVE_PREFIX)) return key;
+    return this.series.keys().next().value;
   }
 
   private async withLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
@@ -263,13 +402,23 @@ export class MarketDataCache implements SharedMarketCache {
   }
 }
 
+function answerCacheRequest(cache: SharedMarketCache, msg: MarketCacheRpcPayload) {
+  switch (msg.op) {
+    case "bars":
+      return cache.getBars(msg.venue, msg.symbol, msg.timeframe, msg.from, msg.to, msg.live);
+    case "barBlock":
+      return cache.getBarBlock(msg.venue, msg.symbol, msg.timeframe, msg.from, msg.to);
+    case "funding":
+      return cache.getFunding(msg.venue, msg.symbol, msg.from, msg.to);
+    case "market":
+      return cache.getMarket(msg.venue, msg.symbol);
+  }
+}
+
 export function attachMarketCacheHost(port: MessagePort, cache: SharedMarketCache): () => void {
   const onMessage = async (msg: MarketCacheRpcRequest) => {
     try {
-      const value =
-        msg.op === "bars"
-          ? await cache.getBars(msg.venue, msg.symbol, msg.timeframe, msg.from, msg.to)
-          : await cache.getMarket(msg.venue, msg.symbol);
+      const value = await answerCacheRequest(cache, msg);
       port.postMessage({ reqId: msg.reqId, ok: true, value } satisfies MarketCacheRpcResponse);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -309,8 +458,12 @@ export function createPortMarketCache(port: MessagePort): SharedMarketCache {
     });
 
   return {
-    getBars: (venue, symbol, timeframe, from, to) =>
-      call<CachedBarsResult>({ op: "bars", venue, symbol, timeframe, from, to }),
+    getBars: (venue, symbol, timeframe, from, to, live) =>
+      call<CachedBarsResult>({ op: "bars", venue, symbol, timeframe, from, to, live }),
+    getBarBlock: (venue, symbol, timeframe, from, to) =>
+      call<CachedBarsResult>({ op: "barBlock", venue, symbol, timeframe, from, to }),
     getMarket: (venue, symbol) => call<MarketSpec>({ op: "market", venue, symbol }),
+    getFunding: (venue, symbol, from, to) =>
+      call<FundingRate[] | null>({ op: "funding", venue, symbol, from, to }),
   };
 }

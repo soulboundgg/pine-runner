@@ -70,6 +70,61 @@ describe("MarketDataCache", () => {
     expect(third.bars).toHaveLength(9);
   });
 
+  it("keeps settled candles past the cache lifetime and reloads the rest", async () => {
+    const DAY = 86_400_000;
+    const now = vi.spyOn(Date, "now").mockReturnValue(BASE + 5 * DAY);
+    const missing = new Set<number>();
+    const fetchBars = vi.fn(async (_v, _s, _tf, from: number, to: number) =>
+      makeBars(from, to).filter((bar) => !missing.has(bar.openTime))
+    );
+    const cache = new MarketDataCache({ fetchBars, fetchMarket: vi.fn() });
+    const load = (symbol: string, live = false) =>
+      cache.getBars("pacifica", symbol, "15", BASE, BASE + 5 * DAY, live);
+    const reloadedFrom = () => fetchBars.mock.lastCall?.[3];
+
+    await load("BTC");
+    missing.add(BASE + 8 * STEP);
+    await load("ETH");
+    await load("ETH", true);
+    missing.clear();
+    now.mockReturnValue(BASE + 5 * DAY + 11 * 60_000);
+
+    expect((await load("BTC")).bars).toHaveLength(480);
+    expect(reloadedFrom()).toBeGreaterThanOrEqual(BASE + 4 * DAY - 2 * STEP);
+    expect((await load("ETH", true)).bars).toHaveLength(480);
+    expect(reloadedFrom()).toBe(BASE);
+    expect((await load("ETH")).bars).toHaveLength(479);
+    expect(reloadedFrom()).toBeGreaterThanOrEqual(BASE + 4 * DAY - 2 * STEP);
+
+    now.mockReturnValue(BASE + 6 * DAY + 11 * 60_000);
+    expect((await load("ETH")).bars).toHaveLength(480);
+    expect(reloadedFrom()).toBe(BASE);
+    now.mockRestore();
+  });
+
+  it("never makes a live run wait for a backtest's candles, or gives them up first", async () => {
+    let finishLong = () => {};
+    const longLoad = new Promise<void>((resolve) => {
+      finishLong = resolve;
+    });
+    const fetchBars = vi.fn(async (_v, _s, _tf, from: number, to: number, live?: boolean) => {
+      if (!live && from === BASE) await longLoad;
+      return makeBars(from, to);
+    });
+    const cache = new MarketDataCache({ fetchBars, fetchMarket: vi.fn() }, { maxSeries: 2 });
+    const load = (symbol: string, from: number, live: boolean) =>
+      cache.getBars("lighter", symbol, "15", from, BASE + 100 * STEP, live);
+
+    const backtest = load("BTC", BASE, false);
+    expect((await load("BTC", BASE + 90 * STEP, true)).bars).toHaveLength(10);
+    finishLong();
+    expect((await backtest).bars).toHaveLength(100);
+
+    await load("ETH", BASE + 90 * STEP, false);
+    expect((await load("BTC", BASE + 90 * STEP, true)).hit).toBe(true);
+    expect((await load("BTC", BASE + 90 * STEP, false)).hit).toBe(false);
+  });
+
   it("does not cache an unready latest bar as complete", async () => {
     let ready = false;
     const fetchBars = vi.fn(async (_v, _s, _tf, from: number, to: number) => {

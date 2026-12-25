@@ -1,15 +1,22 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Lighter perps: GET /candles returns at most 500 bars counted back from
 // end_timestamp, so we page backwards. Tick size and qty step come from
-// /orderBookDetails (price_decimals / size_decimals).
+// /orderBookDetails (price_decimals / size_decimals). GET /fundings takes seconds,
+// serves at most 750 hours, and reports the rate in percent with the paying side.
 import type { SharedMarketCache } from "../../market-cache.ts";
-import { type Bar, fetchJson, VenueProvider } from "./base.ts";
-import type { HistoryWindow, MarketSpec } from "./types.ts";
+import { type Bar, fetchJson, sleep, VenueProvider } from "./base.ts";
+import type { FundingRate, HistoryWindow, MarketSpec } from "./types.ts";
 
 const DEFAULT_REST = "https://mainnet.zklighter.elliot.ai/api/v1";
 const PAGE_BARS = 500;
 const MAX_PAGES = 200;
+const HOUR_MS = 3_600_000;
+const PAGE_FUNDING_HOURS = 700;
 const DETAILS_TTL_MS = 300_000;
+const MINUTE_MS = 60_000;
+// Lighter allows an IP 60 requests in any minute (docs.lighter.xyz, rate limits).
+// Each kind stops at its own count, so live runs always have room.
+const PER_MINUTE = { live: 56, history: 48, finer: 30 };
 
 const RESOLUTIONS: Record<string, string> = {
   "1": "1m",
@@ -23,6 +30,7 @@ const RESOLUTIONS: Record<string, string> = {
 };
 
 type CandleRow = { t: number; o: number; h: number; l: number; c: number; v: number };
+type FundingRow = { timestamp: number; rate: string; direction: "long" | "short" };
 type OrderBookDetail = {
   symbol: string;
   market_id: number;
@@ -34,6 +42,7 @@ export class LighterProvider extends VenueProvider {
   protected readonly nativeTimeframes = Object.keys(RESOLUTIONS);
   private details: Promise<OrderBookDetail[]> | null = null;
   private detailsFetchedAt = 0;
+  private sent: number[] = [];
 
   constructor(
     window: HistoryWindow,
@@ -43,11 +52,44 @@ export class LighterProvider extends VenueProvider {
     super("lighter", window, sharedCache);
   }
 
-  protected async fetchBars(
+  private async get<T>(path: string, kind: keyof typeof PER_MINUTE): Promise<T> {
+    const limit = PER_MINUTE[kind];
+    for (;;) {
+      const now = Date.now();
+      this.sent = this.sent.filter((at) => now - at < MINUTE_MS);
+      const blocking = this.sent[this.sent.length - limit];
+      if (blocking === undefined) break;
+      await sleep(blocking + MINUTE_MS - now);
+    }
+    this.sent.push(Date.now());
+    return fetchJson<T>(`${this.restUrl}${path}`, "lighter");
+  }
+
+  override loadRawBlock(
     symbol: string,
     timeframe: string,
     from: number,
     to: number
+  ): Promise<Bar[]> {
+    return this.loadPages(symbol, timeframe, from, to, "finer");
+  }
+
+  protected fetchBars(
+    symbol: string,
+    timeframe: string,
+    from: number,
+    to: number,
+    live = false
+  ): Promise<Bar[]> {
+    return this.loadPages(symbol, timeframe, from, to, live ? "live" : "history");
+  }
+
+  private async loadPages(
+    symbol: string,
+    timeframe: string,
+    from: number,
+    to: number,
+    kind: keyof typeof PER_MINUTE
   ): Promise<Bar[]> {
     const resolution = RESOLUTIONS[timeframe];
     if (!resolution) throw new Error(`lighter: no ${timeframe} candles`);
@@ -62,10 +104,7 @@ export class LighterProvider extends VenueProvider {
         end_timestamp: String(end),
         count_back: String(PAGE_BARS),
       });
-      const body = await fetchJson<{ c?: CandleRow[] }>(
-        `${this.restUrl}/candles?${query}`,
-        "lighter"
-      );
+      const body = await this.get<{ c?: CandleRow[] }>(`/candles?${query}`, kind);
       const rows = body.c ?? [];
       if (rows.length === 0) break;
       for (const row of rows) {
@@ -85,6 +124,32 @@ export class LighterProvider extends VenueProvider {
     return bars;
   }
 
+  protected override async fetchFunding(
+    symbol: string,
+    from: number,
+    to: number
+  ): Promise<FundingRate[]> {
+    const { market_id } = await this.detail(symbol);
+    const rates = new Map<number, number>();
+    for (let start = from; start < to; start += PAGE_FUNDING_HOURS * HOUR_MS) {
+      const end = Math.min(start + PAGE_FUNDING_HOURS * HOUR_MS, to);
+      const query = new URLSearchParams({
+        market_id: String(market_id),
+        resolution: "1h",
+        start_timestamp: String(Math.floor(start / 1000)),
+        end_timestamp: String(Math.floor(end / 1000)),
+        count_back: "0",
+      });
+      const body = await this.get<{ fundings?: FundingRow[] }>(`/fundings?${query}`, "history");
+      for (const row of body.fundings ?? []) {
+        const time = row.timestamp * 1000;
+        if (time <= from || time > to) continue;
+        rates.set(time, (Number(row.rate) / 100) * (row.direction === "short" ? -1 : 1));
+      }
+    }
+    return [...rates].map(([time, rate]) => ({ time, rate })).sort((a, b) => a.time - b.time);
+  }
+
   protected async fetchMarket(symbol: string): Promise<MarketSpec> {
     const detail = await this.detail(symbol);
     return {
@@ -100,9 +165,9 @@ export class LighterProvider extends VenueProvider {
     const now = Date.now();
     if (!this.details || now - this.detailsFetchedAt > DETAILS_TTL_MS) {
       this.detailsFetchedAt = now;
-      this.details = fetchJson<{ order_book_details?: OrderBookDetail[] }>(
-        `${this.restUrl}/orderBookDetails`,
-        "lighter"
+      this.details = this.get<{ order_book_details?: OrderBookDetail[] }>(
+        "/orderBookDetails",
+        "live"
       )
         .then((body) => body.order_book_details ?? [])
         .catch((error) => {

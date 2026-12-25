@@ -59,6 +59,10 @@ export type BacktestRequest = {
   higherTimeframeFrom?: number;
   /** Replace the script's commission and slippage. Omitted: the script's own. */
   costs?: CostOverrides;
+  /** Settle candles that reach both a stop and a target on finer candles. */
+  intrabar?: boolean;
+  /** Report the funding each position paid. Never changes a fill or `metrics`. */
+  funding?: boolean;
   include?: { fills?: boolean; plots?: boolean };
 };
 
@@ -79,6 +83,7 @@ export type ErrorCode =
   | "market_data_failed"
   | "self_check_failed"
   | "candle_not_ready"
+  | "history_loading"
   | "internal";
 
 export type ErrorBody = { ok: false; error: { code: ErrorCode; message: string } };
@@ -178,6 +183,19 @@ export type ClosedTrade = {
   profit: number;
   commission: number;
   returnPct: number;
+  /** Worst unrealized loss while open, as a percent of entry value. */
+  maxLossPct: number;
+  fundingIndex?: { entry: number; exit: number };
+};
+
+/** A position open at the end; `profit` is unrealized, after entry costs. */
+export type OpenTrade = Omit<ClosedTrade, "exitOrderId" | "exitTime" | "exitPrice">;
+
+export type Mark = {
+  time: number;
+  close: number;
+  /** Running total per unit held long. A trade paid (exit - entry) * qty, negated for a short. */
+  fundingIndex: number;
 };
 
 export type NormalizedRun = {
@@ -205,6 +223,7 @@ export type NormalizedRun = {
   openOrders: OpenOrder[];
   fills: Fill[] | null;
   trades: ClosedTrade[];
+  openTrades: OpenTrade[];
   metrics: {
     netProfit: number;
     netProfitPct: number;
@@ -284,13 +303,23 @@ export type BacktestResult = NormalizedRun & {
   window: { from: number; to: number; tradeFrom: number | null; higherTimeframeFrom: number };
   engine: EngineInfo;
   timing: { marketDataMs: number; runMs: number; totalMs: number };
+  marks: Mark[];
+  /** Hourly payments found of those expected; null when not charged. */
+  funding: { payments: number; expected: number } | null;
+  /** Null when not requested, or on a 1m chart. */
+  intrabar: { timeframe: string; ambiguous: number; resolved: number } | null;
+  /**
+   * Open time of the chart candle after the last missing one, null when none is
+   * missing. `/v1/run` needs every candle from its `from`, so start runs from here on.
+   */
+  lastGapEnd: number | null;
   /** The last closed bar of the chart window. */
   lastBar: { openTime: number; close: number } | null;
   /** The cost overrides applied, with slippage as the ticks Pine used. Null: the script's own. */
   costs: (CostOverrides & { slippageTicks: number }) | null;
 };
 
-export type RunRequest = Omit<BacktestRequest, "to" | "include"> & {
+export type RunRequest = Omit<BacktestRequest, "to" | "include" | "intrabar" | "funding"> & {
   tradeFrom: number;
   until: number;
   cursor: number;
@@ -341,7 +370,7 @@ export function parseRunRequest(body: unknown): RunRequest {
     );
   }
   const request = parseBacktestRequest({ ...body, to: until });
-  const { to: _to, include: _include, ...base } = request;
+  const { to: _to, include: _include, intrabar: _intrabar, funding: _funding, ...base } = request;
   return { ...base, tradeFrom, until, cursor, engineVersion: body.engineVersion };
 }
 
@@ -457,6 +486,8 @@ export function parseBacktestRequest(body: unknown): BacktestRequest {
     tradeFrom: optionalTime(body, "tradeFrom"),
     higherTimeframeFrom: optionalTime(body, "higherTimeframeFrom"),
     costs: optionalCosts(body),
+    ...(body.intrabar === true ? { intrabar: true } : {}),
+    ...(body.funding === true ? { funding: true } : {}),
     include: { fills: include.fills !== false, plots: include.plots === true },
   };
 }

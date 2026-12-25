@@ -15,6 +15,7 @@ import type {
   Fill,
   NormalizedRun,
   OpenOrder,
+  OpenTrade,
   OrderType,
   PlotKind,
   PlotPoint,
@@ -42,6 +43,7 @@ export type EngineTrade = {
   size: number;
   profit?: number;
   commission?: number;
+  max_drawdown?: number;
   status: "open" | "closed";
 };
 
@@ -393,7 +395,34 @@ function readString(config: Record<string, unknown>, key: string): string | null
 
 // ── Main ──────────────────────────────────────────────────────────────────────
 
-export type NormalizeOptions = { includeFills?: boolean; includePlots?: boolean };
+export type NormalizeOptions = {
+  includeFills?: boolean;
+  includePlots?: boolean;
+  plotsFrom?: number;
+};
+
+function tradeEntry(trade: RankedTrade) {
+  const entryValue = Math.abs(trade.size * trade.entry_price);
+  return {
+    tradeId: trade.key,
+    direction: (trade.size > 0 ? "long" : "short") as "long" | "short",
+    entryOrderId: trade.entry_id,
+    entryTime: trade.entry_time,
+    entryPrice: trade.entry_price,
+    qty: Math.abs(trade.size),
+    commission: trade.commission ?? 0,
+    maxLossPct: entryValue > 0 ? ((trade.max_drawdown ?? 0) / entryValue) * 100 : 0,
+  };
+}
+
+function toOpenTrade(trade: RankedTrade, lastClose: number): OpenTrade {
+  const profit = (lastClose - trade.entry_price) * trade.size - (trade.commission ?? 0);
+  return {
+    ...tradeEntry(trade),
+    profit,
+    returnPct: (profit / Math.abs(trade.size * trade.entry_price)) * 100,
+  };
+}
 
 export function normalizeStrategyRun(
   input: { ctx: EngineContext; candles: EngineCandle[]; symbol: string; timeframe: string },
@@ -479,22 +508,20 @@ export function normalizeStrategyRun(
   const trades = ranked
     .filter((trade) => trade.status === "closed")
     .map((trade) => ({
-      tradeId: trade.key,
-      direction: (trade.size > 0 ? "long" : "short") as "long" | "short",
-      entryOrderId: trade.entry_id,
+      ...tradeEntry(trade),
       exitOrderId: trade.exit_id ?? null,
-      entryTime: trade.entry_time,
       exitTime: trade.exit_time ?? null,
-      entryPrice: trade.entry_price,
       exitPrice: trade.exit_price ?? null,
-      qty: Math.abs(trade.size),
       profit: trade.profit ?? 0,
-      commission: trade.commission ?? 0,
       returnPct: ((trade.profit ?? 0) / Math.abs(trade.size * trade.entry_price)) * 100,
     }));
 
   const positionSize = strategy.position_size ?? 0;
   const lastClose = candles.at(-1)?.close ?? null;
+  const openTrades =
+    lastClose === null
+      ? []
+      : ranked.filter((trade) => trade.status !== "closed").map((t) => toOpenTrade(t, lastClose));
   const equityNow = equityBefore(Number.POSITIVE_INFINITY);
   const openOrders = (strategy.pending_orders ?? [])
     .filter((order) => order.status === "pending")
@@ -545,6 +572,7 @@ export function normalizeStrategyRun(
     openOrders,
     fills: options.includeFills === false ? null : fills,
     trades,
+    openTrades,
     metrics: {
       netProfit,
       netProfitPct: (netProfit / initialCapital) * 100,
@@ -557,20 +585,21 @@ export function normalizeStrategyRun(
       sortino: strategy.sortino_ratio ?? null,
       buyAndHoldPct: strategy.buy_and_hold_per_gain ?? null,
     },
-    plots: options.includePlots ? normalizePlots(ctx) : null,
+    plots: options.includePlots ? normalizePlots(ctx, options.plotsFrom) : null,
     checks: { positionMatchesEngine, exitsOnlyReduce },
   };
 }
 
 /** Plot series by key with their style; display only. Internal drawing buffers (__labels__ …) dropped. */
-function normalizePlots(ctx: EngineContext): Record<string, PlotSeries> {
+function normalizePlots(ctx: EngineContext, from = 0): Record<string, PlotSeries> {
   const plots: Record<string, PlotSeries> = {};
   // Pine draws a plot on the price pane when the script declares overlay=true
   // or the plot sets force_overlay=true.
   const scriptOverlay = ctx.strategy?.config?.overlay === true || ctx.indicator?.overlay === true;
   for (const [key, plot] of Object.entries(ctx.plots ?? {})) {
     if (key.startsWith("__")) continue;
-    const series = normalizePlotSeries(key, plot, scriptOverlay);
+    const data = from ? plot.data?.filter((point) => point.time >= from) : plot.data;
+    const series = normalizePlotSeries(key, { ...plot, data }, scriptOverlay);
     if (series) plots[key] = series;
   }
   return plots;
