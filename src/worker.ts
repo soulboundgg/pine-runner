@@ -68,6 +68,7 @@ async function runJob(job: Job): Promise<{ result: JobResult; meta: JobRunMeta }
       bars,
       cacheHits,
       cacheMisses,
+      series: requests.map(({ symbol, timeframe, from }) => ({ symbol, timeframe, from })),
     },
   };
 }

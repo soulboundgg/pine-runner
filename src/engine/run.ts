@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import type { BacktestResult, RunAction, RunRequest, RunResult } from "../protocol.ts";
 import { type BacktestDeps, runBacktest } from "./backtest.ts";
 import { EngineError } from "./errors.ts";
-import { runIdentity, validateRunWindow } from "./run-identity.ts";
+import { notReadyRun, runIdentity, validateRunWindow } from "./run-identity.ts";
 import { timeframeMs } from "./timeframes.ts";
 import { ENGINE } from "./version.ts";
 
@@ -29,18 +29,7 @@ export async function runPine(request: RunRequest, deps: BacktestDeps = {}): Pro
     );
   } catch (error) {
     if (error instanceof EngineError && error.code === "candle_not_ready")
-      return {
-        ok: true,
-        ready: false,
-        identity,
-        until: request.until,
-        cursor: request.cursor,
-        newActions: [],
-        openOrders: [],
-        position: null,
-        checks: null,
-        engine: ENGINE,
-      };
+      return notReadyRun(request);
     throw error;
   }
   const actions: RunAction[] = result.actions.map((action) => ({

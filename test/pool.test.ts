@@ -58,4 +58,27 @@ describe("WorkerPool", () => {
     expect(await codeOf(spinning)).toBe("timeout");
     expect(await queued).toEqual({ echo: "queued" });
   });
+
+  it("runs live work before backtests and keeps a thread free of them", async () => {
+    const p = makePool({ size: 2 });
+    const order: string[] = [];
+    const start = (kind: "backtest" | "run", name: string) =>
+      p.runTimed({ kind, payload: { source: "slow" } } as Job, {
+        onStart: () => order.push(name),
+      });
+    const work = [
+      start("backtest", "backtest 1"),
+      start("backtest", "backtest 2"),
+      start("run", "run 1"),
+      start("run", "run 2"),
+    ];
+    expect(order).toEqual(["backtest 1", "run 1"]);
+    await Promise.all(work);
+    expect(order).toEqual(["backtest 1", "run 1", "run 2", "backtest 2"]);
+  });
+
+  it("still runs backtests on a single thread", async () => {
+    const backtest = { kind: "backtest", payload: { source: "hello" } } as Job;
+    expect(await makePool().run(backtest)).toEqual({ echo: "hello" });
+  });
 });

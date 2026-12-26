@@ -15,8 +15,10 @@ import { BacktestJobs } from "./backtest-jobs.ts";
 import type { DataBudgets } from "./engine/backtest.ts";
 import { EngineError } from "./engine/errors.ts";
 import { createVenueMarketFetcher } from "./engine/providers/index.ts";
+import { notReadyRun } from "./engine/run-identity.ts";
 import { ENGINE } from "./engine/version.ts";
 import type { Job, TimedJobResult } from "./jobs.ts";
+import { LiveCandles } from "./live-candles.ts";
 import { MarketDataCache } from "./market-cache.ts";
 import { PoolError, WorkerPool } from "./pool.ts";
 import {
@@ -95,6 +97,7 @@ function dataBudgets(timeoutMs: number): DataBudgets {
 const config = readConfig();
 const runCache = new RunCache();
 const marketCache = new MarketDataCache(createVenueMarketFetcher());
+const liveCandles = new LiveCandles(marketCache, config.timeoutMs);
 const pool = new WorkerPool({
   workerUrl: new URL("./worker.mjs", import.meta.url),
   size: config.workers,
@@ -166,8 +169,13 @@ function jobTargetLabel(job: Job): string {
   return `${job.kind} ${job.payload.venue.toUpperCase()}:${job.payload.symbol} ${job.payload.timeframe}`;
 }
 
-function formatTimingSuffix(timed: TimedJobResult | null, runCacheHit?: boolean): string {
+function formatTimingSuffix(
+  timed: TimedJobResult | null,
+  runCacheHit?: boolean,
+  candlesMs?: number
+): string {
   const parts: string[] = [];
+  if (candlesMs !== undefined) parts.push(`candles=${candlesMs}ms`);
   if (timed) {
     parts.push(`queue=${timed.queueMs}ms`);
     if (timed.meta) {
@@ -262,11 +270,17 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
   const label = jobTargetLabel(job);
   let timed: TimedJobResult | null = null;
   let runCacheHit: boolean | undefined;
+  let candlesMs: number | undefined;
   let result: import("./jobs.ts").JobResult;
   try {
     if (job.kind === "run") {
       const cached = await runCache.runDetailed(job.payload, async (payload) => {
+        const candlesFrom = Date.now();
+        const ready = await liveCandles.load(payload);
+        candlesMs = Date.now() - candlesFrom;
+        if (!ready) return notReadyRun(payload);
         timed = await pool.runTimed({ kind: "run", payload });
+        if (timed.meta?.series) liveCandles.remember(payload, timed.meta.series);
         return timed.result as import("./protocol.ts").RunResult;
       });
       result = cached.result;
@@ -288,7 +302,7 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     throw error;
   }
   console.info(
-    `[pine-runner] ${label} ok in ${Date.now() - started} ms${formatTimingSuffix(timed, runCacheHit)}`
+    `[pine-runner] ${label} ok in ${Date.now() - started} ms${formatTimingSuffix(timed, runCacheHit, candlesMs)}`
   );
   sendJson(res, 200, result);
 }

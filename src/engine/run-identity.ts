@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { createHash } from "node:crypto";
-import type { RunRequest } from "../protocol.ts";
+import type { RunRequest, RunResult } from "../protocol.ts";
 import { EngineError } from "./errors.ts";
 import { timeframeMs } from "./timeframes.ts";
 import { ENGINE } from "./version.ts";
@@ -22,6 +22,22 @@ export function runIdentity(request: RunRequest): string {
       })
     )
     .digest("hex");
+}
+
+/** The answer while the venue has not published the run's last candle. */
+export function notReadyRun(request: RunRequest): RunResult {
+  return {
+    ok: true,
+    ready: false,
+    identity: runIdentity(request),
+    until: request.until,
+    cursor: request.cursor,
+    newActions: [],
+    openOrders: [],
+    position: null,
+    checks: null,
+    engine: ENGINE,
+  };
 }
 
 export function validateRunWindow(request: RunRequest, now = Date.now()): void {

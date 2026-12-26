@@ -17,12 +17,15 @@ export type Job =
 
 export type JobResult = CompileResult | BacktestResult | RunResult;
 
+export type CandleSeries = { symbol: string; timeframe: string; from: number };
+
 export type JobRunMeta = {
   marketDataMs: number;
   runMs: number;
   bars: number;
   cacheHits: number;
   cacheMisses: number;
+  series?: CandleSeries[];
 };
 
 export type TimedJobResult = {

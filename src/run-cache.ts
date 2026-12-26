@@ -13,7 +13,7 @@ export class RunCache {
   >();
   private bytes = 0;
   constructor(
-    private readonly maxEntries = 64,
+    private readonly maxEntries = 256,
     private readonly maxBytes = 8 * 1024 * 1024,
     private readonly ttlMs = 300_000
   ) {}

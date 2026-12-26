@@ -133,7 +133,7 @@ export class WorkerPool {
     const now = Date.now();
     for (const slot of this.slots) {
       if (slot.current) continue;
-      const next = this.queue.shift();
+      const next = this.takeNext();
       if (!next) return;
       const timer = setTimeout(() => {
         this.replace(
@@ -145,6 +145,18 @@ export class WorkerPool {
       slot.worker.postMessage({ id: next.id, job: next.job } satisfies JobRequestMessage);
       next.onStart?.();
     }
+  }
+
+  /**
+   * Live runs and compiles go ahead of backtests, which can hold a thread for most
+   * of their timeout, so one thread is always kept for the others.
+   */
+  private takeNext(): Pending | undefined {
+    const urgent = this.queue.findIndex(({ job }) => job.kind !== "backtest");
+    if (urgent !== -1) return this.queue.splice(urgent, 1)[0];
+    const backtests = this.slots.filter((slot) => slot.current?.job.kind === "backtest").length;
+    if (backtests >= Math.max(1, this.slots.length - 1)) return undefined;
+    return this.queue.shift();
   }
 
   private onMessage(slot: Slot, message: JobResponseMessage): void {
