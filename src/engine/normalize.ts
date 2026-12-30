@@ -25,6 +25,7 @@ import type {
 } from "../protocol.ts";
 
 const EPS = 1e-12;
+const FLAT_TOLERANCE = 1e-9;
 
 // ── PineTS ledger shapes (only the fields we read) ─────────────────────────────
 
@@ -447,7 +448,10 @@ export function normalizeStrategyRun(
   const seen = new Map<string, number>();
   const fills: Fill[] = legs.map((leg) => {
     const positionBefore = position;
-    position += leg.side === "buy" ? leg.qty : -leg.qty;
+    const next = position + (leg.side === "buy" ? leg.qty : -leg.qty);
+    // Adding up partial fills leaves float dust after a full close, and it grows with
+    // size. Read as a position, it looks like the exit flipped direction.
+    position = Math.abs(next) <= leg.qty * FLAT_TOLERANCE ? 0 : next;
     const candle = candles[leg.barIndex];
     const barTime = candle?.openTime ?? leg.time;
     // Stable across re-runs from the same history anchor: bar time, kind, Pine

@@ -172,6 +172,55 @@ describe("normalizeStrategyRun", () => {
     ]);
   });
 
+  // One short closed in parts: `lots` sum to the entry, but not exactly in floating point.
+  function shortClosedInParts(lots: number[], exitBars: number[]) {
+    return normalizeStrategyRun(
+      {
+        ctx: {
+          strategy: {
+            initial_capital: 1_000_000,
+            position_size: 0,
+            closedtrades: lots.map((size, index) => ({
+              id: `trade_${index}`,
+              entry_id: "Short",
+              entry_price: 101,
+              entry_bar_index: 1,
+              entry_time: 900_000,
+              exit_id: `Close ${index}`,
+              exit_price: 102,
+              exit_bar_index: exitBars[index],
+              exit_time: (exitBars[index] ?? 0) * 900_000,
+              size: -size,
+              profit: 0,
+              status: "closed" as const,
+            })),
+            opentrades: [],
+          },
+        },
+        candles,
+        symbol: "LIGHTER:NVDA",
+        timeframe: "15",
+      },
+      { includeFills: true }
+    );
+  }
+
+  it("treats the rounding left by a full close as flat, not as a flipped position", () => {
+    const lots = [206.904, 237.645, 255.06, 6864.889];
+    const leftover = lots.reduce((left, lot) => left + lot, -lots.reduce((sum, lot) => sum + lot));
+    expect(leftover).toBeGreaterThan(1e-12);
+
+    const result = shortClosedInParts(lots, [2, 3, 4, 5]);
+    expect(result.checks).toEqual({ positionMatchesEngine: true, exitsOnlyReduce: true });
+    expect(result.fills?.at(-1)?.positionAfter).toBe(0);
+    expect(result.actions.at(-1)?.action).toBe("flat");
+  });
+
+  it("still rejects an exit that has no position to close", () => {
+    const result = shortClosedInParts([5], [0]);
+    expect(result.checks.exitsOnlyReduce).toBe(false);
+  });
+
   it("orders same-bar fills exit(old) → entry(new) → exit(new) and passes its self-checks", () => {
     const result = run();
     const bar3 = (result.fills ?? []).filter((fill) => fill.barIndex === 3);
